@@ -1,5 +1,6 @@
 package chat.mural.ui
 
+import android.text.format.Formatter
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
@@ -32,11 +33,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -63,7 +67,9 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogWindowProvider
 import chat.mural.MuralViewModel
 import chat.mural.R
-import chat.mural.core.LanguageRegistry
+import chat.mural.core.AndroidLanguages
+import chat.mural.core.ApproximateVoicePolicy
+import chat.mural.core.DownloadProgress
 import chat.mural.core.MeaningLanguages
 import chat.mural.core.MinuteBalanceTime
 import chat.mural.core.Passage
@@ -71,11 +77,17 @@ import chat.mural.core.SessionRecord
 import chat.mural.core.Speaker
 import chat.mural.core.UsageSummary
 import chat.mural.core.ProviderFailureKind
+import chat.mural.ondevice.CataloguedModel
+import chat.mural.ondevice.OnDeviceModel
+import chat.mural.ondevice.OnDeviceModelCatalogue
+import chat.mural.ondevice.SpeechInputEngine
+import chat.mural.ondevice.TeacherVoiceEngine
+import chat.mural.ondevice.TeacherVoiceSelector
 import kotlinx.coroutines.launch
 
 @Composable
-fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Unit, onReviewConsent: () -> Unit,
-                   onAccount: (() -> Unit)? = null, accountSummary: String? = null,
+fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Unit, onImportModel: () -> Unit,
+                   onReviewConsent: () -> Unit, onAccount: (() -> Unit)? = null, accountSummary: String? = null,
                    focusAdvanced: Boolean = false, onDismiss: () -> Unit = {}) {
     var page by rememberSaveable { mutableStateOf("main") }
     var keyDialog by rememberSaveable { mutableStateOf(false) }
@@ -90,6 +102,9 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
     var deleteSession by remember { mutableStateOf<SessionRecord?>(null) }
     var sourceDialog by rememberSaveable { mutableStateOf(false) }
     var pendingSource by rememberSaveable { mutableStateOf<chat.mural.core.ConversationProvider?>(null) }
+    var pendingDownload by remember { mutableStateOf<CataloguedModel?>(null) }
+    var modelLink by rememberSaveable { mutableStateOf(false) }
+    var deleteModel by remember { mutableStateOf<OnDeviceModel?>(null) }
     var switchBalance by remember { mutableStateOf<Long?>(null) }
     var checkingSwitch by remember { mutableStateOf(false) }
     var switchTicket by remember { mutableIntStateOf(0) }
@@ -127,6 +142,7 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
         val title = when (page) {
             "interests" -> stringResource(R.string.settings_interests_label)
             "data" -> stringResource(R.string.settings_learning_data)
+            "models" -> stringResource(R.string.settings_on_device_models)
             "key" -> stringResource(R.string.settings_openai_key)
             "about" -> stringResource(R.string.settings_about)
             else -> stringResource(R.string.settings_navigation_title)
@@ -160,7 +176,7 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
                         SettingsGroup(stringResource(R.string.settings_your_learning),
                             stringResource(if (vm.isRunning) R.string.settings_language_running_footer else R.string.settings_language_footer)) {
                             SettingsChoiceRow(stringResource(R.string.settings_learning_language), vm.language.settingsTitle, vm.language.id,
-                                LanguageRegistry.all.map { it.id to it.settingsTitle }, "settings-learning-language", !vm.isRunning, vm::selectLanguage)
+                                AndroidLanguages.all.map { it.id to it.settingsTitle }, "settings-learning-language", !vm.isRunning, vm::selectLanguage)
                             SettingsDivider()
                             SettingsMeaningSwitch(prefs.meaningVisible, vm::toggleMeaning)
                             SettingsDivider()
@@ -194,12 +210,49 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
                     item {
                         SettingsGroup(stringResource(R.string.settings_advanced)) {
                             SettingsChoiceRow(stringResource(R.string.settings_conversation_access),
-                                stringResource(if (vm.conversationProvider == chat.mural.core.ConversationProvider.HOSTED_MINUTES)
-                                    R.string.account_mural_minutes else R.string.settings_my_openai_key),
+                                stringResource(providerLabel(vm.conversationProvider)),
                                 vm.conversationProvider.name,
-                                listOf(chat.mural.core.ConversationProvider.HOSTED_MINUTES.name to stringResource(R.string.account_mural_minutes),
-                                    chat.mural.core.ConversationProvider.PERSONAL_KEY.name to stringResource(R.string.settings_my_openai_key)),
+                                listOf(chat.mural.core.ConversationProvider.HOSTED_MINUTES,
+                                    chat.mural.core.ConversationProvider.PERSONAL_KEY,
+                                    chat.mural.core.ConversationProvider.ON_DEVICE)
+                                    .map { it.name to stringResource(providerLabel(it)) },
                                 "settings-conversation-access", !vm.isRunning, ::chooseSource)
+                            if (vm.conversationProvider == chat.mural.core.ConversationProvider.ON_DEVICE) {
+                                Text(stringResource(R.string.settings_on_device_note), style = MaterialTheme.typography.bodySmall,
+                                    color = MuralColors.Secondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+                                val readiness = vm.onDeviceReadiness
+                                // Several transfers can be in flight: this summary names the oldest one,
+                                // and the picker shows every model's own progress.
+                                val downloading = readiness.downloads.firstOrNull()
+                                SettingsDivider()
+                                // One tap into the catalogue: download, switch, paste a link, import or delete.
+                                SettingsRow(stringResource(R.string.settings_on_device_active_model),
+                                    when {
+                                        downloading != null -> downloadStatus(downloading)
+                                        readiness.failure != null -> readiness.failure
+                                        readiness.preparing -> stringResource(R.string.settings_on_device_preparing)
+                                        // A catalogued model shows its own name; an imported file shows its file name.
+                                        readiness.modelID != null -> OnDeviceModelCatalogue.byID(readiness.modelID)
+                                            ?.let { stringResource(it.title) } ?: readiness.modelID
+                                        else -> stringResource(R.string.settings_on_device_none)
+                                    },
+                                    enabled = !vm.isRunning, chevron = true,
+                                    modifier = Modifier.testTag("advanced-on-device-models"), onClick = { page = "models" })
+                                SettingsDivider()
+                                SettingsSwitchRow(stringResource(R.string.settings_on_device_untimed),
+                                    "settings-untimed-on-device", vm.untimedOnDevice, vm::setUntimedOnDevice)
+                                Text(stringResource(R.string.settings_on_device_untimed_note), style = MaterialTheme.typography.bodySmall,
+                                    color = MuralColors.Secondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
+                            }
+                            // The Approximate Voice is Patois only: no other Language Module has a stand-in voice.
+                            if (ApproximateVoicePolicy.offered(vm.language.id)) {
+                                SettingsDivider()
+                                SettingsSwitchRow(stringResource(R.string.settings_approximate_voice),
+                                    "settings-approximate-voice", vm.approximateVoice, vm::setApproximateVoice)
+                                Text(stringResource(R.string.settings_approximate_voice_note), style = MaterialTheme.typography.bodySmall,
+                                    color = MuralColors.Secondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
+                                        .testTag("settings-approximate-voice-note"))
+                            }
                             if (vm.conversationProvider == chat.mural.core.ConversationProvider.PERSONAL_KEY) {
                                 Text(stringResource(R.string.settings_personal_key_note), style = MaterialTheme.typography.bodySmall,
                                     color = MuralColors.Secondary, modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp))
@@ -260,6 +313,183 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
                         SettingsDivider()
                         SettingsRow(stringResource(R.string.settings_delete_all_data), enabled = !vm.isRunning,
                             tint = MuralColors.Red, onClick = { deleteAll = true })
+                    }
+                }
+                "models" -> item {
+                    val readiness = vm.onDeviceReadiness
+                    // Every download in flight; a row reads the progress of its own model file, and
+                    // another model's transfer never disables this row's own action.
+                    val downloads = readiness.downloads
+                    val catalogue = OnDeviceModelCatalogue.conversation
+                    // Curated models that are never the active conversation model: speech input and voices.
+                    val support = OnDeviceModelCatalogue.support
+                    val alternate = OnDeviceModelCatalogue.PARAKEET_TDT_0_6B
+                    val voices = OnDeviceModelCatalogue.voiceSynthesis
+                    val system = OnDeviceModelCatalogue.GEMINI_NANO_AICORE
+                    val stored = vm.onDeviceStoredModels
+                    // A pasted link's download is only on the phone once it lands, so each gets a row of its own.
+                    val inFlight = downloads.filter { progress ->
+                        catalogue.none { it.fileName == progress.fileName } &&
+                            support.none { it.fileName == progress.fileName } &&
+                            stored.none { it.name == progress.fileName }
+                    }.map { OnDeviceModel(it.fileName, it.totalBytes) }
+                    Column(verticalArrangement = Arrangement.spacedBy(22.dp)) {
+                        // Probed each time the picker opens: a phone below AICore's API 33 floor, or one
+                        // AICore does not serve, never sees the zero-download row at all.
+                        LaunchedEffect(Unit) { vm.probeOnDeviceSystemModel() }
+                        SettingsGroup(stringResource(R.string.settings_on_device_models),
+                            stringResource(R.string.settings_on_device_models_footer)) {
+                            if (vm.onDeviceSystemModelAvailable) {
+                                val active = readiness.modelID == system.id
+                                OnDeviceModelRow(title = stringResource(system.title), detail = stringResource(system.description),
+                                    status = if (active) stringResource(R.string.settings_on_device_active_badge)
+                                        else stringResource(R.string.settings_on_device_no_download),
+                                    download = null, enabled = !vm.isRunning,
+                                    action = if (active) null else R.string.settings_on_device_use,
+                                    onAction = { vm.selectOnDeviceModel(system.id) },
+                                    // System-managed: no transfer to cancel and no file to delete.
+                                    onCancel = {}, onDelete = null,
+                                    tag = "on-device-model-${system.id}")
+                                SettingsDivider()
+                            }
+                            catalogue.forEachIndexed { index, model ->
+                                if (index > 0) SettingsDivider()
+                                val name = model.fileName.orEmpty()
+                                val onPhone = stored.firstOrNull { it.name == name }
+                                val active = readiness.modelID == name
+                                val failed = active && !readiness.initialized && !readiness.preparing && readiness.failure != null
+                                OnDeviceModelRow(title = stringResource(model.title), detail = stringResource(model.description),
+                                    status = when {
+                                        active && readiness.preparing -> stringResource(R.string.settings_on_device_preparing)
+                                        failed -> readiness.failure.orEmpty()
+                                        active -> stringResource(R.string.settings_on_device_active_badge)
+                                        onPhone != null -> stringResource(R.string.settings_on_device_downloaded_badge)
+                                        else -> Formatter.formatFileSize(context, model.sizeBytes)
+                                    },
+                                    download = downloads.firstOrNull { it.fileName == name },
+                                    enabled = !vm.isRunning,
+                                    action = when {
+                                        failed -> R.string.settings_try_again
+                                        active -> null
+                                        onPhone != null -> R.string.settings_on_device_use
+                                        else -> R.string.settings_on_device_download
+                                    },
+                                    // Switching the one global active model is a single tap.
+                                    onAction = { if (onPhone != null) vm.selectOnDeviceModel(name) else pendingDownload = model },
+                                    onCancel = vm::cancelOnDeviceDownload,
+                                    onDelete = onPhone?.let { file -> { deleteModel = file } },
+                                    tag = "on-device-model-${model.id}")
+                            }
+                        }
+                        val own = stored.filterNot { file ->
+                            (catalogue + support).any { it.fileName == file.name }
+                        } + inFlight
+                        if (own.isNotEmpty()) SettingsGroup(stringResource(R.string.settings_on_device_stored_group)) {
+                            own.forEachIndexed { index, file ->
+                                if (index > 0) SettingsDivider()
+                                val active = readiness.modelID == file.name
+                                val removable = stored.any { it.name == file.name }
+                                OnDeviceModelRow(title = file.name,
+                                    detail = if (file.sizeBytes > 0) Formatter.formatFileSize(context, file.sizeBytes) else "",
+                                    status = if (active) stringResource(R.string.settings_on_device_active_badge) else "",
+                                    download = downloads.firstOrNull { it.fileName == file.name },
+                                    enabled = !vm.isRunning,
+                                    action = if (active) null else R.string.settings_on_device_use,
+                                    onAction = { vm.selectOnDeviceModel(file.name) },
+                                    onCancel = vm::cancelOnDeviceDownload,
+                                    onDelete = if (removable) { { deleteModel = file } } else null,
+                                    tag = "on-device-stored-model-$index")
+                            }
+                        }
+                        // The learner's speech input: the active model's own microphone, or a
+                        // dedicated speech recognition model downloaded and deleted right here.
+                        val onPhone = stored.firstOrNull { it.name == alternate.fileName }
+                        SettingsGroup(stringResource(R.string.settings_on_device_speech_input),
+                            stringResource(R.string.settings_on_device_speech_input_footer)) {
+                            SettingsChoiceRow(stringResource(R.string.settings_on_device_speech_input_choice),
+                                stringResource(if (vm.onDeviceSpeechInput == SpeechInputEngine.PARAKEET)
+                                    alternate.title else R.string.settings_on_device_speech_native),
+                                vm.onDeviceSpeechInput.name,
+                                listOf(SpeechInputEngine.NATIVE_AUDIO.name to
+                                    stringResource(R.string.settings_on_device_speech_native),
+                                    SpeechInputEngine.PARAKEET.name to stringResource(alternate.title)),
+                                "on-device-speech-input", !vm.isRunning,
+                                { vm.selectOnDeviceSpeechInput(SpeechInputEngine.valueOf(it)) })
+                            SettingsDivider()
+                            OnDeviceModelRow(title = stringResource(alternate.title),
+                                detail = stringResource(alternate.description),
+                                status = if (onPhone != null)
+                                    stringResource(R.string.settings_on_device_downloaded_badge)
+                                else Formatter.formatFileSize(context, alternate.sizeBytes),
+                                download = downloads.firstOrNull { it.fileName == alternate.fileName },
+                                enabled = !vm.isRunning,
+                                action = if (onPhone != null) null else R.string.settings_on_device_download,
+                                onAction = { pendingDownload = alternate },
+                                onCancel = vm::cancelOnDeviceDownload,
+                                onDelete = onPhone?.let { file -> { deleteModel = file } },
+                                tag = "on-device-speech-model-${alternate.id}")
+                        }
+                        // The teacher's voice: the phone's own text-to-speech, or an open-weight voice
+                        // picked per language and downloaded and deleted right here.
+                        val module = vm.language
+                        val teacherVoice = vm.onDeviceTeacherVoices[module.id] ?: TeacherVoiceEngine.PLATFORM
+                        SettingsGroup(stringResource(R.string.settings_on_device_teacher_voice),
+                            stringResource(R.string.settings_on_device_teacher_voice_footer)) {
+                            SettingsChoiceRow(module.settingsTitle,
+                                OnDeviceModelCatalogue.voiceModel(teacherVoice)?.let { stringResource(it.title) }
+                                    ?: stringResource(R.string.settings_on_device_voice_platform),
+                                teacherVoice.name,
+                                listOf(TeacherVoiceEngine.PLATFORM.name to
+                                    stringResource(R.string.settings_on_device_voice_platform),
+                                    TeacherVoiceEngine.KOKORO_82M.name to
+                                    stringResource(R.string.settings_on_device_voice_kokoro_option),
+                                    TeacherVoiceEngine.POCKET_TTS_100M.name to
+                                    stringResource(R.string.settings_on_device_voice_pocket_option)),
+                                "on-device-teacher-voice", !vm.isRunning,
+                                { vm.selectOnDeviceTeacherVoice(TeacherVoiceEngine.valueOf(it)) })
+                            // No open-weight voice speaks European Portuguese: say so, never promise it.
+                            if (TeacherVoiceSelector.speaksAnotherVariety(module.locale))
+                                Text(stringResource(R.string.settings_on_device_voice_variety_note),
+                                    style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary,
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                        .testTag("on-device-voice-variety-note"))
+                            // A picked open-weight voice that does not speak this language (PocketTTS for
+                            // Mandarin or Japanese) falls back to the phone's own voice: say so, never let a
+                            // learner think it speaks their language.
+                            if (teacherVoice != TeacherVoiceEngine.PLATFORM &&
+                                TeacherVoiceSelector.voice(teacherVoice, module.locale) == null)
+                                Text(stringResource(R.string.settings_on_device_voice_uncovered_note,
+                                    OnDeviceModelCatalogue.voiceModel(teacherVoice)?.let { stringResource(it.title) }.orEmpty()),
+                                    style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary,
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                        .testTag("on-device-voice-uncovered-note"))
+                            voices.forEach { voice ->
+                                SettingsDivider()
+                                val voiceOnPhone = stored.firstOrNull { it.name == voice.fileName }
+                                OnDeviceModelRow(title = stringResource(voice.title),
+                                    detail = stringResource(voice.description),
+                                    status = if (voiceOnPhone != null)
+                                        stringResource(R.string.settings_on_device_downloaded_badge)
+                                    else Formatter.formatFileSize(context, voice.sizeBytes),
+                                    download = downloads.firstOrNull { it.fileName == voice.fileName },
+                                    enabled = !vm.isRunning,
+                                    // The choice row above picks the voice: a voice model only downloads here.
+                                    action = if (voiceOnPhone != null) null else R.string.settings_on_device_download,
+                                    onAction = { pendingDownload = voice },
+                                    onCancel = vm::cancelOnDeviceDownload,
+                                    onDelete = voiceOnPhone?.let { file -> { deleteModel = file } },
+                                    tag = "on-device-voice-model-${voice.id}")
+                            }
+                        }
+                        SettingsGroup {
+                            SettingsRow(stringResource(R.string.settings_on_device_link), chevron = true,
+                                enabled = !vm.isRunning, modifier = Modifier.testTag("on-device-link"),
+                                onClick = { modelLink = true })
+                            SettingsDivider()
+                            SettingsRow(stringResource(R.string.settings_on_device_import), enabled = !vm.isRunning,
+                                symbol = SettingsSymbol.IMPORT, modifier = Modifier.testTag("advanced-on-device-import"),
+                                onClick = onImportModel)
+                        }
                     }
                 }
                 "key" -> item {
@@ -324,11 +554,17 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
         }
     }
     if (sourceDialog) AlertDialog(onDismissRequest = { switchTicket++; sourceDialog = false },
-        title = { Text(stringResource(if (pendingSource == chat.mural.core.ConversationProvider.HOSTED_MINUTES)
-            R.string.settings_switch_hosted_title else R.string.settings_switch_key_title)) },
+        title = { Text(stringResource(when (pendingSource) {
+            chat.mural.core.ConversationProvider.HOSTED_MINUTES -> R.string.settings_switch_hosted_title
+            chat.mural.core.ConversationProvider.ON_DEVICE -> R.string.settings_switch_on_device_title
+            else -> R.string.settings_switch_key_title
+        })) },
         text = { Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(stringResource(if (pendingSource == chat.mural.core.ConversationProvider.HOSTED_MINUTES)
-                R.string.settings_switch_hosted_note else R.string.settings_switch_key_note))
+            Text(stringResource(when (pendingSource) {
+                chat.mural.core.ConversationProvider.HOSTED_MINUTES -> R.string.settings_switch_hosted_note
+                chat.mural.core.ConversationProvider.ON_DEVICE -> R.string.settings_switch_on_device_note
+                else -> R.string.settings_switch_key_note
+            }))
             if (pendingSource == chat.mural.core.ConversationProvider.HOSTED_MINUTES) {
                 Text(when {
                     checkingSwitch -> stringResource(R.string.settings_checking_minutes)
@@ -352,8 +588,10 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
             }
         } },
         confirmButton = { MuralTextButton(onClick = {
-            if (pendingSource == chat.mural.core.ConversationProvider.PERSONAL_KEY) {
-                vm.selectConversationProvider(chat.mural.core.ConversationProvider.PERSONAL_KEY); sourceDialog = false
+            val choice = pendingSource
+            if (choice != chat.mural.core.ConversationProvider.HOSTED_MINUTES) {
+                // Personal Key and On-Device Model need no balance check: the explicit choice is enough.
+                choice?.let(vm::selectConversationProvider); sourceDialog = false
             } else {
                 val ticket = switchTicket
                 scope.launch {
@@ -372,10 +610,23 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
             }
         }, modifier = Modifier.testTag("settings-source-confirm"), enabled = !vm.isRunning && (pendingSource != chat.mural.core.ConversationProvider.HOSTED_MINUTES ||
             (!checkingSwitch && switchBalance != null && switchBalance!! > 0))) {
-            Text(stringResource(if (pendingSource == chat.mural.core.ConversationProvider.HOSTED_MINUTES)
-                R.string.account_mural_minutes else R.string.settings_my_openai_key))
+            Text(stringResource(providerLabel(pendingSource)))
         } }, dismissButton = { MuralTextButton(onClick = { switchTicket++; sourceDialog = false }) { Text(stringResource(R.string.common_cancel)) } })
     if (keyDialog) KeyDialog(vm, keyDialogUseAfterSave, onDismiss = { keyDialog = false })
+    pendingDownload?.let { model -> DownloadConfirmDialog(vm, model, onDismiss = { pendingDownload = null }) }
+    if (modelLink) OnDeviceLinkDialog(enabled = !vm.isRunning,
+        onDismiss = { modelLink = false }, onDownload = { modelLink = false; vm.downloadOnDeviceModelURL(it) })
+    deleteModel?.let { file ->
+        val curated = (OnDeviceModelCatalogue.conversation + OnDeviceModelCatalogue.support)
+            .firstOrNull { it.fileName == file.name }
+        ConfirmDialog(
+            stringResource(R.string.settings_on_device_delete_confirm_title,
+                curated?.let { stringResource(it.title) } ?: file.name),
+            stringResource(R.string.settings_on_device_delete_confirm_message,
+                Formatter.formatFileSize(context, file.sizeBytes)),
+            stringResource(R.string.common_delete),
+            { vm.deleteOnDeviceModel(file.name); deleteModel = null }, { deleteModel = null })
+    }
     if (notices) NoticesDialog(onDismiss = { notices = false })
     if (history) SettingsHistorySheet(vm, onDismiss = { history = false }, onSelect = { transcript = it }, onDelete = { deleteSession = it })
     if (permissionDetails) AlertDialog(onDismissRequest = { permissionDetails = false },
@@ -408,6 +659,13 @@ fun SettingsScreen(vm: MuralViewModel, onExport: () -> Unit, onImport: () -> Uni
     transcript?.let { TranscriptDialog(vm, it, onDismiss = { transcript = null }) }
 }
 
+/** The learner-facing name of a Conversation Provider: one label in the picker and in its confirm. */
+private fun providerLabel(provider: chat.mural.core.ConversationProvider?) = when (provider) {
+    chat.mural.core.ConversationProvider.HOSTED_MINUTES -> R.string.account_mural_minutes
+    chat.mural.core.ConversationProvider.ON_DEVICE -> R.string.settings_on_device_model
+    else -> R.string.settings_my_openai_key
+}
+
 private fun issueLabel(kind: ProviderFailureKind, context: android.content.Context): String = context.getString(when (kind) {
     ProviderFailureKind.creditExhausted -> R.string.settings_issue_credit
     ProviderFailureKind.spendLimit -> R.string.settings_issue_spend
@@ -434,7 +692,7 @@ private fun SettingsHistorySheet(vm: MuralViewModel, onDismiss: () -> Unit, onSe
                     SettingsGroup {
                         Column(Modifier.fillMaxWidth().clickable { onSelect(session) }.padding(16.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
                             Text(session.title, style = MaterialTheme.typography.titleMedium)
-                            Text("${LanguageRegistry.get(session.languageID)?.name ?: session.languageID} · ${formatDate(session.startedAt)}",
+                            Text("${AndroidLanguages.get(session.languageID)?.name ?: session.languageID} · ${formatDate(session.startedAt)}",
                                 color = MuralColors.Secondary, style = MaterialTheme.typography.bodySmall)
                         }
                         SettingsDivider()
@@ -489,6 +747,89 @@ private fun ConfirmDialog(title: String, message: String, confirm: String, onCon
         confirmButton = { MuralTextButton(onClick = onConfirm) { Text(confirm, color = MuralColors.Red) } },
         dismissButton = { MuralTextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } },
     )
+}
+
+/** The learner-facing progress of one in-flight model download. */
+@Composable
+private fun downloadStatus(download: DownloadProgress): String =
+    if (download.fraction >= 0f) stringResource(R.string.settings_on_device_downloading_percent, (download.fraction * 100).toInt())
+    else stringResource(R.string.settings_on_device_downloading_size,
+        Formatter.formatFileSize(LocalContext.current, download.receivedBytes))
+
+/** One catalogue row: what the model is, what it costs in storage, and the one action it takes.
+ * [onCancel] stops this row's own download, so one cancel never touches another model's transfer. */
+@Composable
+private fun OnDeviceModelRow(title: String, detail: String, status: String, download: DownloadProgress?,
+    enabled: Boolean, action: Int?, onAction: () -> Unit, onCancel: (String) -> Unit, onDelete: (() -> Unit)?, tag: String) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).testTag(tag),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+            if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary)
+        }
+        if (detail.isNotEmpty()) Text(detail, style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary)
+        if (download != null) {
+            val bar = Modifier.fillMaxWidth().height(4.dp).testTag("$tag-progress")
+            // A pasted link can arrive in chunks, so its total stays unknown until it lands.
+            if (download.fraction >= 0f) LinearProgressIndicator({ download.fraction }, bar,
+                color = MuralColors.Orange, trackColor = MuralColors.Peach)
+            else LinearProgressIndicator(bar, color = MuralColors.Orange, trackColor = MuralColors.Peach)
+            Text(downloadStatus(download), style = MaterialTheme.typography.bodySmall, color = MuralColors.Secondary)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            if (download != null) MuralTextButton(onClick = { onCancel(download.fileName) }, modifier = Modifier.testTag("$tag-cancel")) {
+                Text(stringResource(R.string.settings_on_device_cancel_download), color = MuralColors.Secondary)
+            } else if (action != null) Button(onClick = onAction, enabled = enabled, modifier = Modifier.testTag("$tag-action"),
+                colors = ButtonDefaults.buttonColors(containerColor = MuralColors.Orange, contentColor = MuralColors.Ink)) {
+                Text(stringResource(action))
+            }
+            if (onDelete != null) MuralTextButton(onClick = onDelete, enabled = enabled, modifier = Modifier.testTag("$tag-delete")) {
+                Text(stringResource(R.string.settings_on_device_delete_model), color = MuralColors.Red)
+            }
+        }
+    }
+}
+
+/** The warnings a multi-gigabyte download earns before one byte is fetched. */
+@Composable
+private fun DownloadConfirmDialog(vm: MuralViewModel, model: CataloguedModel, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    // Planned once: free storage and memory are the phone's, not the composition's.
+    val plan = remember(model) { vm.onDeviceDownloadPlan(model) }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_on_device_download_confirm_title, stringResource(model.title))) },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(stringResource(R.string.settings_on_device_download_size_note, Formatter.formatFileSize(context, model.sizeBytes)))
+            if (plan.largeDownload) Text(stringResource(R.string.settings_on_device_download_large_warning), color = MuralColors.Secondary)
+            if (plan.lowMemory) Text(stringResource(R.string.settings_on_device_download_memory_warning, model.minDeviceMemoryGb),
+                color = MuralColors.Secondary)
+            if (plan.refused) Text(stringResource(R.string.settings_on_device_download_storage_warning,
+                Formatter.formatFileSize(context, plan.shortfallBytes)), color = MuralColors.Red)
+        } },
+        confirmButton = { Button(onClick = { vm.downloadOnDeviceModel(model); onDismiss() },
+            enabled = !plan.refused && !vm.isRunning, modifier = Modifier.testTag("on-device-download-confirm"),
+            colors = ButtonDefaults.buttonColors(containerColor = MuralColors.Orange, contentColor = MuralColors.Ink)) {
+            Text(stringResource(R.string.settings_on_device_download)) } },
+        dismissButton = { MuralTextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } })
+}
+
+@Composable
+private fun OnDeviceLinkDialog(enabled: Boolean, onDismiss: () -> Unit, onDownload: (String) -> Unit) {
+    var link by rememberSaveable { mutableStateOf("") }
+    AlertDialog(onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.settings_on_device_link)) },
+        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            MuralTextField(link, { link = it.take(500) }, Modifier.fillMaxWidth().testTag("on-device-link-input"),
+                singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, autoCorrectEnabled = false),
+                label = { Text(stringResource(R.string.settings_on_device_link_hint)) })
+            Text(stringResource(R.string.settings_on_device_link_note), style = MaterialTheme.typography.bodySmall,
+                color = MuralColors.Secondary)
+        } },
+        confirmButton = { Button(onClick = { onDownload(link.trim()) }, enabled = enabled && link.isNotBlank(),
+            modifier = Modifier.testTag("on-device-link-download"),
+            colors = ButtonDefaults.buttonColors(containerColor = MuralColors.Orange, contentColor = MuralColors.Ink)) {
+            Text(stringResource(R.string.settings_on_device_download)) } },
+        dismissButton = { MuralTextButton(onClick = onDismiss) { Text(stringResource(R.string.common_cancel)) } })
 }
 
 @Composable

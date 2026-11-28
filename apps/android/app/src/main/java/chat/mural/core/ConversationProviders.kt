@@ -5,14 +5,31 @@ import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
 
 /** Choice is explicit. An unavailable provider never authorizes use of the other one. */
-enum class ConversationProvider { PERSONAL_KEY, HOSTED_MINUTES }
+enum class ConversationProvider { PERSONAL_KEY, HOSTED_MINUTES, ON_DEVICE }
+
+/** Session Provenance of an On-Device Model session, carried by the existing optional
+ * `SessionRecord.providerID` so JSON backups keep their format. */
+const val ON_DEVICE_PROVIDER_ID = "on-device"
 
 @kotlinx.serialization.Serializable
-data class ConversationContinuationCheckpoint(val sessionID: String, val accountID: String) {
+data class ConversationContinuationCheckpoint(val sessionID: String, val accountID: String,
+    val onDevice: Boolean = false) {
     fun recover(sessions: List<SessionRecord>, accountID: String, languageID: String): SessionRecord? =
-        if (this.accountID != accountID) null else sessions.firstOrNull {
+        if (onDevice || this.accountID != accountID) null else sessions.firstOrNull {
             it.id == sessionID && it.languageID == languageID && it.endedAt != null &&
                 it.endReason in listOf("Time limit", "Reserved conversation time ended")
+        }
+
+    /**
+     * An On-Device Model continuation: no owner and no minute balance take part, so the interrupted
+     * conversation of the same Language Module is offered again after a low-memory kill. Its
+     * transcript has to be on this phone, or there is nothing for the learner to continue.
+     */
+    fun recoverOnDevice(sessions: List<SessionRecord>, languageID: String): SessionRecord? =
+        if (!onDevice) null else sessions.firstOrNull {
+            it.id == sessionID && it.languageID == languageID && it.endedAt != null &&
+                it.fragments.isNotEmpty() && it.endReason in listOf("Time limit",
+                    ConversationContinuationPolicy.RECOVERED_ON_DEVICE_END_REASON)
         }
 }
 
@@ -29,15 +46,50 @@ data class HostedReadiness(val accountID: String? = null, val availableMilliseco
     val ready get() = enabled && accountID != null && MinuteBalanceTime.isEligible(availableMilliseconds) && !checking
 }
 
+/** One in-flight On-Device Model download: the learner-facing progress of a multi-gigabyte transfer. */
+data class DownloadProgress(val fileName: String, val receivedBytes: Long, val totalBytes: Long) {
+    /** 0f..1f, or -1f while the host has announced no size (a pasted link served in chunks). */
+    val fraction: Float get() = if (totalBytes > 0) (receivedBytes.toFloat() / totalBytes).coerceIn(0f, 1f) else -1f
+}
+
+/** On-Device Model readiness: a model file on this phone that the Model Runtime has initialized.
+ * No key and no minute balance take part; [failure] carries the learner-facing reason and
+ * [downloads] every transfer in flight, one row's progress each, so a learner mid-download is told
+ * why Talk cannot start. [audioInput] says whether the active model can hear the learner's speech,
+ * so a voice conversation is honestly refused for a model that cannot. */
+data class OnDeviceReadiness(val modelID: String? = null, val initialized: Boolean = false,
+    val preparing: Boolean = false, val failure: String? = null,
+    val downloads: List<DownloadProgress> = emptyList(), val audioInput: Boolean = false) {
+    val ready get() = modelID != null && initialized && !preparing && failure == null
+}
+
 object ConversationProviderPolicy {
-    fun recoveryTickets(tickets: List<FinalAssessmentTicket>, hostedIDs: Set<String>) =
-        tickets.filterNot { it.sessionID in hostedIDs }
-    fun enqueueRecovery(session: SessionRecord, tickets: List<FinalAssessmentTicket>, hostedIDs: Set<String>): List<FinalAssessmentTicket> =
-        if (session.id in hostedIDs) tickets.filterNot { it.sessionID == session.id }
+    /** Hosted and On-Device Model sessions have no personal key to recover a final assessment with. */
+    fun recoveryTickets(tickets: List<FinalAssessmentTicket>, hostedIDs: Set<String>, onDeviceIDs: Set<String>) =
+        tickets.filterNot { it.sessionID in hostedIDs || it.sessionID in onDeviceIDs }
+    fun enqueueRecovery(session: SessionRecord, tickets: List<FinalAssessmentTicket>, hostedIDs: Set<String>, onDeviceIDs: Set<String>): List<FinalAssessmentTicket> =
+        if (session.id in hostedIDs || session.id in onDeviceIDs) tickets.filterNot { it.sessionID == session.id }
         else if (session.endedAt != null) FinalAssessmentRecovery.enqueue(session, tickets) else tickets
 
-    fun canStart(choice: ConversationProvider, hasKey: Boolean, hosted: HostedReadiness): Boolean =
-        when (choice) { ConversationProvider.PERSONAL_KEY -> hasKey; ConversationProvider.HOSTED_MINUTES -> hosted.ready }
+    /** Only Mural Minutes move a minute balance. An On-Device Model conversation costs nothing. */
+    fun consumesMinutes(choice: ConversationProvider) = choice == ConversationProvider.HOSTED_MINUTES
+
+    /** An Untimed Conversation has no conversation-length limit: duration never ends it, and only the
+     * existing idle end or manual end applies. Every cloud provider keeps its session limit. */
+    fun endsForDuration(isOnDeviceSession: Boolean, untimedOnDevice: Boolean, elapsedSeconds: Double, sessionMinutes: Int): Boolean =
+        !(isOnDeviceSession && untimedOnDevice) && elapsedSeconds > sessionMinutes * 60
+
+    /** Assessment evidence keeps Session Provenance inside the unchanged `Assessment.context`: an
+     * On-Device Model judgment stays distinguishable from a cloud one, in records and in backups. */
+    fun assessmentContext(onDevice: Boolean, themeID: String?) =
+        if (onDevice) "$ON_DEVICE_PROVIDER_ID:${themeID ?: "free"}" else themeID ?: "free"
+
+    fun canStart(choice: ConversationProvider, hasKey: Boolean, hosted: HostedReadiness, onDevice: OnDeviceReadiness): Boolean =
+        when (choice) {
+            ConversationProvider.PERSONAL_KEY -> hasKey
+            ConversationProvider.HOSTED_MINUTES -> hosted.ready
+            ConversationProvider.ON_DEVICE -> onDevice.ready
+        }
 }
 
 /** The same short, valid message history can be passed to either voice provider. */

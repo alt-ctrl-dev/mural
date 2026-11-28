@@ -21,6 +21,62 @@ class ConversationProvidersTest {
         session.endReason = "Imported unfinished conversation"
         assertNull(restored.recover(listOf(session), "original-owner", "nb"))
     }
+
+    @Test fun anOnDeviceContinuationSurvivesRelaunchWithNoOwnerAndNeverLeaksIntoTheHostedOne() {
+        fun interrupted(reason: String, spoken: Boolean = true) = SessionRecord(languageID = "pt-PT").apply {
+            if (spoken) append(Fragment(id = "f-1", speaker = Speaker.user, text = "Olá", startMS = 0, endMS = 900))
+            endedAt = nowSeconds(); endReason = reason
+        }
+        val timed = interrupted("Time limit")
+        val checkpoint = ConversationContinuationCheckpoint(timed.id, "", onDevice = true)
+        val encoded = Json.encodeToString(kotlinx.serialization.serializer<ConversationContinuationCheckpoint>(), checkpoint)
+        val restored = Json.decodeFromString<ConversationContinuationCheckpoint>(encoded)
+        assertTrue(restored.onDevice)
+        // A timed on-device conversation is offered again after a relaunch, with no owner to match.
+        assertEquals(timed.id, restored.recoverOnDevice(listOf(timed), "pt-PT")?.id)
+        assertNull(restored.recoverOnDevice(listOf(timed), "ja"))
+        // Neither checkpoint can be recovered as the other kind.
+        assertNull(restored.recover(listOf(timed), "", "pt-PT"))
+        assertNull(checkpoint.copy(onDevice = false, accountID = "owner").recoverOnDevice(listOf(timed), "pt-PT"))
+
+        // A low-memory kill leaves the repository's own recovery reason on the unfinished session.
+        val killed = interrupted(ConversationContinuationPolicy.RECOVERED_ON_DEVICE_END_REASON)
+        val onDeviceIDs = setOf(killed.id)
+        val languageID = "pt-PT"
+        assertEquals(killed.id, ConversationContinuationPolicy
+            .recoveredOnDeviceSession(listOf(killed), onDeviceIDs, languageID, null)?.id)
+        assertEquals(killed.id, ConversationContinuationCheckpoint(killed.id, "", onDevice = true)
+            .recoverOnDevice(listOf(killed), languageID)?.id)
+        // Another provider's provenance, another Language Module, a transcript that never got a
+        // fragment, a session the learner already declined, and a conversation the learner ended
+        // themselves are none of them continuable.
+        assertNull(ConversationContinuationPolicy.recoveredOnDeviceSession(listOf(killed), emptySet(), languageID, null))
+        assertNull(ConversationContinuationPolicy.recoveredOnDeviceSession(listOf(killed), onDeviceIDs, "ja", null))
+        assertNull(ConversationContinuationPolicy
+            .recoveredOnDeviceSession(listOf(killed), onDeviceIDs, languageID, killed.id))
+        val empty = interrupted(ConversationContinuationPolicy.RECOVERED_ON_DEVICE_END_REASON, spoken = false)
+        assertNull(ConversationContinuationPolicy
+            .recoveredOnDeviceSession(listOf(empty), setOf(empty.id), languageID, null))
+        val ended = interrupted("Ended by you")
+        assertNull(ConversationContinuationPolicy
+            .recoveredOnDeviceSession(listOf(ended), setOf(ended.id), languageID, null))
+    }
+
+    @Test fun continueResumesTypedWhenThisPhoneHasNoVoiceForTheSavedConversation() {
+        fun resumes(provider: ConversationProvider, typedOnly: Boolean, hears: Boolean, wasVoice: Boolean) =
+            ConversationContinuationPolicy.resumesVoice(provider, typedOnly, hears, wasVoice)
+        // A voice conversation continues as voice on a provider that can hear it. Mural Minutes
+        // carry voice leases only, so their continuation is always the voice one.
+        assertTrue(resumes(ConversationProvider.PERSONAL_KEY, typedOnly = false, hears = false, wasVoice = true))
+        assertTrue(resumes(ConversationProvider.ON_DEVICE, typedOnly = false, hears = true, wasVoice = true))
+        assertTrue(resumes(ConversationProvider.HOSTED_MINUTES, typedOnly = false, hears = false, wasVoice = true))
+        // A Typed-only Module, an On-Device Model that cannot hear, and a conversation that was
+        // typed all continue typed: never a microphone prompt that leads to a no-op.
+        assertFalse(resumes(ConversationProvider.ON_DEVICE, typedOnly = true, hears = true, wasVoice = true))
+        assertFalse(resumes(ConversationProvider.ON_DEVICE, typedOnly = false, hears = false, wasVoice = true))
+        assertFalse(resumes(ConversationProvider.PERSONAL_KEY, typedOnly = false, hears = false, wasVoice = false))
+        assertFalse(resumes(ConversationProvider.ON_DEVICE, typedOnly = false, hears = true, wasVoice = false))
+    }
     private val response = APIResult("Hola", emptyList(), APIUsage(12, 4))
     private class Teacher(val action: suspend (HelperPurpose?) -> APIResult) : TeachingClient {
         override suspend fun respond(instructions: String, input: String, schema: JsonObject?, search: Boolean,
@@ -55,12 +111,78 @@ class ConversationProvidersTest {
 
     @Test fun selectionNeverFallsBackBetweenPersonalKeyAndHosted() {
         val ready = HostedReadiness("owner", 1, true)
-        assertTrue(ConversationProviderPolicy.canStart(ConversationProvider.PERSONAL_KEY, true, HostedReadiness()))
-        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.PERSONAL_KEY, false, ready))
-        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, true, HostedReadiness()))
-        assertTrue(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, false, ready))
+        val onDevice = OnDeviceReadiness("gemma-4-e4b.litertlm", initialized = true)
+        assertTrue(ConversationProviderPolicy.canStart(ConversationProvider.PERSONAL_KEY, true, HostedReadiness(), onDevice))
+        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.PERSONAL_KEY, false, ready, onDevice))
+        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, true, HostedReadiness(), onDevice))
+        assertTrue(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, false, ready, onDevice))
         for (invalid in listOf(ready.copy(accountID = null), ready.copy(availableMilliseconds = 0), ready.copy(enabled = false), ready.copy(checking = true)))
-            assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, true, invalid))
+            assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, true, invalid, onDevice))
+    }
+
+    @Test fun onDeviceModelStartsOnlyWithAnImportedInitializedModel() {
+        val imported = "gemma-4-e4b.litertlm"
+        val ready = OnDeviceReadiness(imported, initialized = true)
+        val funded = HostedReadiness("owner", 60_000, true)
+        assertTrue(ConversationProviderPolicy.canStart(ConversationProvider.ON_DEVICE, false, HostedReadiness(), ready))
+        // No key and no minute balance can start an On-Device Model conversation, and an
+        // unavailable On-Device Model never authorizes another Conversation Provider.
+        for (unready in listOf(OnDeviceReadiness(), OnDeviceReadiness(imported), ready.copy(preparing = true),
+                OnDeviceReadiness(imported, initialized = true, failure = "The model could not start.")))
+            assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.ON_DEVICE, true, funded, unready))
+        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.PERSONAL_KEY, false, funded, ready))
+        assertFalse(ConversationProviderPolicy.canStart(ConversationProvider.HOSTED_MINUTES, true, HostedReadiness(), ready))
+    }
+
+    @Test fun onDeviceModelSessionsNeverConsumeOrRequireMuralMinutes() {
+        assertTrue(ConversationProviderPolicy.consumesMinutes(ConversationProvider.HOSTED_MINUTES))
+        assertFalse(ConversationProviderPolicy.consumesMinutes(ConversationProvider.ON_DEVICE))
+        assertFalse(ConversationProviderPolicy.consumesMinutes(ConversationProvider.PERSONAL_KEY))
+    }
+
+    @Test fun anUntimedConversationNeverEndsByDurationAndCloudProvidersStayTimed() {
+        val limit = 15
+        val atLimit = limit * 60.0
+        val pastLimit = atLimit + 1.0
+        // An Untimed Conversation has no conversation-length limit: only the existing idle end or
+        // manual end applies, so no duration ever ends it.
+        for (elapsed in listOf(0.0, atLimit, pastLimit, 24 * 3600.0))
+            assertFalse(ConversationProviderPolicy.endsForDuration(true, true, elapsed, limit))
+        // With the toggle off, timed On-Device Model behavior is unchanged.
+        assertFalse(ConversationProviderPolicy.endsForDuration(true, false, atLimit, limit))
+        assertTrue(ConversationProviderPolicy.endsForDuration(true, false, pastLimit, limit))
+        // The toggle reaches On-Device Model sessions only: Personal Key and Mural Minutes keep the
+        // conversation length at every duration.
+        for (untimed in listOf(false, true)) {
+            assertFalse(ConversationProviderPolicy.endsForDuration(false, untimed, atLimit, limit))
+            assertTrue(ConversationProviderPolicy.endsForDuration(false, untimed, pastLimit, limit))
+            assertTrue(ConversationProviderPolicy.endsForDuration(false, untimed, 24 * 3600.0, limit))
+        }
+    }
+
+    @Test fun onDeviceProvenanceExcludesPersonalKeyAssessmentRecovery() {
+        val record = SessionRecord(languageID = "es", title = "test", providerID = ON_DEVICE_PROVIDER_ID, endedAt = nowSeconds())
+        record.usageFinal = true
+        record.append(Fragment(speaker = Speaker.user, text = "Buenos días", startMS = 0, endMS = 100))
+        val ticket = FinalAssessmentRecovery.enqueue(record, emptyList()).single()
+        val onDevice = setOf(record.id)
+        assertTrue(ConversationProviderPolicy.recoveryTickets(listOf(ticket), emptySet(), onDevice).isEmpty())
+        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, listOf(ticket), emptySet(), onDevice).isEmpty())
+        record.correctFragment(record.fragments.single().id, "Buenas tardes")
+        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, emptyList(), emptySet(), onDevice).isEmpty())
+        assertEquals(1, ConversationProviderPolicy.enqueueRecovery(record, emptyList(), emptySet(), emptySet()).size)
+    }
+
+    @Test fun onDeviceSessionsKeepTheExistingJsonBackupFormat() {
+        val onDevice = SessionRecord(languageID = "es", title = "test", providerID = ON_DEVICE_PROVIDER_ID, endedAt = nowSeconds())
+        onDevice.usageFinal = true
+        fun keys(record: SessionRecord) = Json.parseToJsonElement(
+            ArchiveCodec.encode(Archive(sessions = mutableListOf(record)))).jsonObject["sessions"]!!.jsonArray.single().jsonObject.keys
+        // Session Provenance rides the existing optional providerID: no archive field is added.
+        assertEquals(keys(SessionRecord(languageID = "es", title = "test", providerID = "hosted-session", endedAt = nowSeconds())), keys(onDevice))
+        val restored = ArchiveCodec.decode(ArchiveCodec.encode(Archive(sessions = mutableListOf(onDevice))))
+        assertEquals(ON_DEVICE_PROVIDER_ID, restored.sessions.single().providerID)
+        assertTrue(restored.sessions.single().usageFinal)
     }
 
     @Test fun acknowledgedGuestRecoveryDetachesOnlyThatOwnersLeasesAndCannotReuseThemForMember() = runTest {
@@ -197,11 +319,11 @@ class ConversationProvidersTest {
         record.append(Fragment(speaker = Speaker.user, text = "Buenos días", startMS = 0, endMS = 100))
         val ticket = FinalAssessmentRecovery.enqueue(record, emptyList()).single()
         val hosted = setOf(record.id)
-        assertTrue(ConversationProviderPolicy.recoveryTickets(listOf(ticket), hosted).isEmpty())
-        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, listOf(ticket), hosted).isEmpty())
+        assertTrue(ConversationProviderPolicy.recoveryTickets(listOf(ticket), hosted, emptySet()).isEmpty())
+        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, listOf(ticket), hosted, emptySet()).isEmpty())
         record.correctFragment(record.fragments.single().id, "Buenas tardes")
-        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, emptyList(), hosted).isEmpty())
-        assertEquals(1, ConversationProviderPolicy.enqueueRecovery(record, emptyList(), emptySet()).size)
+        assertTrue(ConversationProviderPolicy.enqueueRecovery(record, emptyList(), hosted, emptySet()).isEmpty())
+        assertEquals(1, ConversationProviderPolicy.enqueueRecovery(record, emptyList(), emptySet(), emptySet()).size)
     }
 
     @Test fun reservedDeadlineEndsLocallyAndDeletingHistoryDiscardsHelperAccess() = runTest {

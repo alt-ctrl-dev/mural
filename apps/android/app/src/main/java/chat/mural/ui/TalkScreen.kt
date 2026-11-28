@@ -83,6 +83,7 @@ import chat.mural.R
 import chat.mural.core.SessionRecord
 import chat.mural.core.Speaker
 import chat.mural.core.ConversationProvider
+import chat.mural.core.isTypedOnly
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -161,7 +162,7 @@ fun TalkScreen(
             val status = if (vm.hasContinuation) {
                 stringResource(if (vm.continuationReady) R.string.talk_status_continue_ready
                     else if (vm.continuationNeedsMinutes) R.string.talk_status_continue_saved else R.string.talk_status_continue_settling)
-            } else statusText(vm.state, vm.isMuted, vm.isVoiceSession, vm.inactivitySeconds)
+            } else statusText(vm.state, vm.isMuted, vm.isVoiceSession, vm.speaksApproximateVoice, vm.inactivitySeconds)
             val statusCaption = buildAnnotatedString {
                 if (vm.inactivitySeconds != null) {
                     withStyle(SpanStyle(fontWeight = FontWeight.Medium, fontFeatureSettings = "tnum")) { append(status.substringBefore('\n')) }
@@ -241,7 +242,8 @@ fun TalkScreen(
             MuralTextButton(onClick = { transcript = vm.session }) { Text(stringResource(R.string.topics_sources_heading)) }
         }
         }
-        if (vm.working) {
+        // An On-Device Model reply is generated on this phone: the same row says Mural is answering.
+        if (vm.working || vm.answering) {
             Spacer(Modifier.height(12.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -253,39 +255,57 @@ fun TalkScreen(
             RoundAction(MuralSymbol.Captions, stringResource(R.string.talk_meaning_label),
                 selected = vm.archive.preferences.meaningVisible, onClick = vm::toggleMeaning)
             Spacer(Modifier.width(when { scrollPage -> 12.dp; compact -> 20.dp; else -> 27.dp }))
-            val micDescription = stringResource(when {
-                vm.state == "active" && !vm.isVoiceSession -> R.string.talk_status_written
-                vm.state != "active" -> R.string.talk_mic_start_desc
-                vm.isMuted -> R.string.talk_mic_unmute_desc
-                else -> R.string.talk_mic_mute_desc
-            })
-            val micEnabled = !busy && (vm.state != "active" || vm.isVoiceSession)
-            Box(Modifier.padding(bottom = if (compact) 15.dp else 19.dp).size(if (compact) 66.dp else 76.dp)
-                .shadow(18.dp, CircleShape, ambientColor = MuralColors.Orange.copy(alpha = .15f), spotColor = MuralColors.Orange.copy(alpha = .25f))
-                .background(Brush.linearGradient(listOf(Color(0xFFFFBA7A), MuralColors.Orange)), CircleShape).clip(CircleShape)
-                .testTag("start-conversation").semantics { contentDescription = micDescription }
-                .clickable(enabled = micEnabled, role = Role.Button) {
-                    if (vm.state == "active" && vm.isVoiceSession) vm.toggleMute()
-                    else if (vm.hasContinuation) conversationChoice = true
-                    else onMicrophone()
-                }, contentAlignment = Alignment.Center) {
-                if (busy) CircularProgressIndicator(Modifier.size(25.dp), color = MuralColors.Ink, strokeWidth = 2.dp)
-                else MuralIcon(if (vm.isMuted && vm.state == "active") MuralSymbol.MicOff else MuralSymbol.Mic,
-                    modifier = Modifier.size(30.dp))
+            // A Typed-only Module has no voice on any provider, so it is offered no microphone.
+            if (!vm.language.isTypedOnly) {
+                val micDescription = stringResource(when {
+                    vm.state == "active" && !vm.isVoiceSession -> R.string.talk_status_written
+                    vm.state != "active" -> R.string.talk_mic_start_desc
+                    vm.isMuted -> R.string.talk_mic_unmute_desc
+                    else -> R.string.talk_mic_mute_desc
+                })
+                val micEnabled = !busy && (vm.state != "active" || vm.isVoiceSession)
+                Box(Modifier.padding(bottom = if (compact) 15.dp else 19.dp).size(if (compact) 66.dp else 76.dp)
+                    .shadow(18.dp, CircleShape, ambientColor = MuralColors.Orange.copy(alpha = .15f), spotColor = MuralColors.Orange.copy(alpha = .25f))
+                    .background(Brush.linearGradient(listOf(Color(0xFFFFBA7A), MuralColors.Orange)), CircleShape).clip(CircleShape)
+                    .testTag("start-conversation").semantics { contentDescription = micDescription }
+                    .clickable(enabled = micEnabled, role = Role.Button) {
+                        if (vm.state == "active" && vm.isVoiceSession) vm.toggleMute()
+                        else if (vm.hasContinuation) conversationChoice = true
+                        else onMicrophone()
+                    }, contentAlignment = Alignment.Center) {
+                    if (busy) CircularProgressIndicator(Modifier.size(25.dp), color = MuralColors.Ink, strokeWidth = 2.dp)
+                    else MuralIcon(if (vm.isMuted && vm.state == "active") MuralSymbol.MicOff else MuralSymbol.Mic,
+                        modifier = Modifier.size(30.dp))
+                }
+                Spacer(Modifier.width(when { scrollPage -> 12.dp; compact -> 20.dp; else -> 27.dp }))
             }
-            Spacer(Modifier.width(when { scrollPage -> 12.dp; compact -> 20.dp; else -> 27.dp }))
             RoundAction(if (vm.isRunning) MuralSymbol.End else MuralSymbol.Transcript,
                 stringResource(if (vm.isRunning) R.string.talk_end_label else R.string.talk_transcript_label),
                 enabled = vm.session != null, onClick = { if (vm.isRunning) vm.end() else transcript = vm.session })
         }
-        if (vm.conversationProvider == ConversationProvider.PERSONAL_KEY && vm.providerIssue != null && !vm.isRunning) {
+        val onDeviceBlocked = vm.conversationProvider == ConversationProvider.ON_DEVICE && !vm.onDeviceReadiness.ready
+        if (!vm.isRunning && ((vm.conversationProvider == ConversationProvider.PERSONAL_KEY && vm.providerIssue != null) || onDeviceBlocked)) {
             MuralTextButton(onClick = onOpenAdvanced, modifier = Modifier.testTag("talk-open-advanced")) {
-                Text(stringResource(R.string.talk_review_openai_issue))
+                // A learner mid-download is told that, rather than pointed at a missing model.
+                Text(stringResource(when {
+                    onDeviceBlocked && vm.onDeviceReadiness.downloads.isNotEmpty() -> R.string.talk_on_device_downloading
+                    onDeviceBlocked -> R.string.talk_review_on_device_issue
+                    else -> R.string.talk_review_openai_issue
+                }))
             }
         }
-        if (vm.state == "active" || microphoneMessage != null) {
+        // An On-Device Model that cannot hear the learner still converses typed, from idle; one that
+        // can hear keeps Talk's idle home screen exactly as a cloud voice provider does.
+        // A Typed-only Module is typed on every provider, so typing is its whole conversation.
+        val onDeviceCannotHear = vm.conversationProvider == ConversationProvider.ON_DEVICE && !vm.canHearOnDeviceVoice
+        if (vm.state == "active" || microphoneMessage != null || vm.language.isTypedOnly || onDeviceCannotHear) {
             Row(horizontalArrangement = Arrangement.spacedBy(18.dp), verticalAlignment = Alignment.CenterVertically) {
-                MuralTextButton(onClick = { typing = true }, enabled = !busy && !vm.working) {
+                MuralTextButton(onClick = {
+                    // A pending Continue/New choice is answered here too: a Typed-only Module has no
+                    // microphone to reopen it with, and dismissing the sheet must not lose it.
+                    if (vm.hasContinuation && !vm.isRunning) conversationChoice = true else typing = true
+                }, enabled = !busy && !vm.working,
+                    modifier = Modifier.testTag("talk-type-button")) {
                     MuralIcon(MuralSymbol.Keyboard, Modifier.size(15.dp)); Spacer(Modifier.width(6.dp))
                     Text(stringResource(R.string.talk_type_button), style = MaterialTheme.typography.bodySmall, color = MuralColors.Ink)
                 }
@@ -316,7 +336,17 @@ fun TalkScreen(
                 }
                 Text(vm.notice ?: stringResource(R.string.notice_continue_settling), color = MuralColors.Secondary,
                     style = MaterialTheme.typography.bodyMedium)
-                Button(onClick = { conversationChoice = false; if (vm.continuationNeedsMinutes) onOpenAccount() else onMicrophone() },
+                Button(onClick = {
+                    conversationChoice = false
+                    when {
+                        vm.continuationNeedsMinutes -> onOpenAccount()
+                        vm.continuationIsVoice -> onMicrophone()
+                        // A Typed-only Module, an On-Device Model that cannot hear the learner and a
+                        // conversation that was typed all carry on typed: the microphone would only
+                        // ask for a permission that start() then ignores.
+                        else -> { vm.continueTypedConversation(); typing = true }
+                    }
+                },
                     enabled = vm.continuationReady || vm.continuationNeedsMinutes,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MuralColors.Orange, contentColor = MuralColors.Ink)) {
@@ -445,9 +475,10 @@ internal fun TypedReplySheet(languageName: String, working: Boolean, onSend: (St
 
 
 @Composable
-private fun statusText(state: String, muted: Boolean, voice: Boolean, inactivitySeconds: Int? = null) = when (state) {
+private fun statusText(state: String, muted: Boolean, voice: Boolean, approximate: Boolean, inactivitySeconds: Int? = null) = when (state) {
     "connecting" -> stringResource(R.string.talk_status_connecting)
-    "active" -> if (inactivitySeconds != null && voice) stringResource(R.string.talk_inactivity_warning, inactivitySeconds) else if (!voice) stringResource(R.string.talk_status_written) else if (muted) stringResource(R.string.talk_status_muted) else stringResource(R.string.talk_status_listening)
+    // A Typed-only Module's teacher is read aloud by a stand-in voice: say which voice that is.
+    "active" -> if (inactivitySeconds != null && voice) stringResource(R.string.talk_inactivity_warning, inactivitySeconds) else if (!voice) stringResource(if (approximate) R.string.talk_status_written_approximate else R.string.talk_status_written) else if (muted) stringResource(R.string.talk_status_muted) else stringResource(R.string.talk_status_listening)
     "closing" -> stringResource(R.string.talk_status_closing)
     "ended" -> stringResource(R.string.talk_status_ended)
     "failed" -> stringResource(R.string.talk_status_failed)

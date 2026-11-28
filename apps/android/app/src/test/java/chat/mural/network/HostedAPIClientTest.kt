@@ -1,6 +1,7 @@
 package chat.mural.network
 
 import chat.mural.core.AccountSession
+import chat.mural.core.AndroidLanguages
 import chat.mural.core.LanguageRegistry
 import chat.mural.core.LearningEngine
 import chat.mural.core.TeachingPolicy
@@ -121,6 +122,25 @@ class HostedAPIClientTest {
             assertEquals("provider-opaque", result.providerSessionID)
             assertEquals(sessionID, result.lease?.sessionID)
             assertFalse(result.toString().contains("v=0")); assertFalse(result.lease.toString().contains(account.accessToken))
+        }
+    }
+
+    @Test fun androidFirstVoiceLocalesAreRefusedUntilHostedAdmitsThem() = runBlocking {
+        // Portuguese (Portugal) and Japanese are Android-first Language Modules: hosted admission in
+        // `services/api/src/live-provider.ts` does not list them yet, so the client refuses them
+        // honestly instead of opening a session the server would reject mid-connection.
+        for (id in listOf("pt-PT", "ja")) {
+            val locale = AndroidLanguages.get(id)!!.locale
+            try { api.createLiveSession(create.copy(language = locale)); fail("$locale accepted") }
+            catch (_: HostedFailure.InvalidRequest) { }
+        }
+        assertEquals(0, server.requestCount)
+        // Every cross-platform registry locale the server does list is still admitted unchanged.
+        for (language in LanguageRegistry.all) {
+            server.enqueue(MockResponse().setBody(created()))
+            api.createLiveSession(create.copy(language = language.locale))
+            assertEquals(JsonPrimitive(language.locale),
+                Json.parseToJsonElement(server.takeRequest().body.readUtf8()).jsonObject["language"])
         }
     }
 

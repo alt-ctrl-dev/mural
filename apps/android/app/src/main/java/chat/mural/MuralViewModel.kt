@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import chat.mural.core.*
 import chat.mural.network.*
+import chat.mural.ondevice.*
 import java.util.UUID
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -46,6 +47,7 @@ internal fun errorMessageRes(e: Throwable): Int = when (e) {
     is CredentialStore.CredentialException.Invalid -> R.string.error_key_invalid
     is CredentialStore.CredentialException.Save -> R.string.error_key_save
     is CredentialStore.CredentialException.Remove -> R.string.error_key_remove
+    is ModelRuntimeException -> R.string.error_on_device_model_failed
     else -> 0
 }
 
@@ -121,23 +123,92 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     var hasContinuation by mutableStateOf(false); private set
     var continuationReady by mutableStateOf(false); private set
     var continuationNeedsMinutes by mutableStateOf(false); private set
+    /** Whether the saved conversation was a voice one: a typed conversation stays typed when continued. */
+    var continuationWasVoice by mutableStateOf(false); private set
+    /** Whether Continue resumes voice or typed Talk on this phone, for the saved conversation. */
+    val continuationIsVoice get() = ConversationContinuationPolicy.resumesVoice(conversationProvider,
+        language.isTypedOnly, canHearOnDeviceVoice, continuationWasVoice)
     private val continuationPreferences = application.getSharedPreferences("mural_continuation", android.content.Context.MODE_PRIVATE)
     private val continuationKey = "v1." + BuildConfig.MANAGED_API_ORIGIN
+    private val continuationDeclinedKey = "declined.v1." + BuildConfig.MANAGED_API_ORIGIN
+    /**
+     * Remembers the On-Device Model continuation the learner just continued or declined. A session a
+     * process death interrupted keeps its recovery reason in the learning record forever, so without
+     * this the same Continue/New choice would come back at every launch.
+     */
+    private fun declineOnDeviceContinuation() {
+        continuationSession?.takeIf { it.id in onDeviceSessionIDs }
+            ?.let { continuationPreferences.edit().putString(continuationDeclinedKey, it.id).apply() }
+    }
     private fun clearContinuation() {
+        declineOnDeviceContinuation()
         continuationSession = null; continuationOwnerID = null; freeBoundaryOwnerID = null
         hasContinuation = false; continuationReady = false; continuationNeedsMinutes = false
+        continuationWasVoice = false
         continuationPreferences.edit().remove(continuationKey).apply()
     }
+    /** A record restored from disk keeps its own evidence of having been a voice conversation. */
+    private fun wasVoice(saved: SessionRecord) = saved.voiceSeconds > 0 || saved.fragments.any { !it.typed }
     private fun restoreContinuation(accountID: String) {
         if (isRunning || hasContinuation || conversationProvider != ConversationProvider.HOSTED_MINUTES) return
         val checkpoint = runCatching { json.decodeFromString<ConversationContinuationCheckpoint>(
             continuationPreferences.getString(continuationKey, null) ?: return) }.getOrNull() ?: return
         val saved = checkpoint.recover(archive.sessions, accountID, language.id) ?: return
         continuationSession = saved; continuationOwnerID = accountID; hasContinuation = true; continuationReady = false
+        continuationWasVoice = wasVoice(saved)
         session = saved; selectedTheme = language.themes.firstOrNull { it.id == saved.themeID }; topicResult = saved.topics.lastOrNull()
         if (saved.themeID == "current") selectedTheme = topicResult?.let(::currentTheme)
         state = "ended"; resetJob?.cancel()
         notice = getApplication<Application>().getString(R.string.notice_continue_settling)
+    }
+    /**
+     * The On-Device Model conversation a low-memory kill or a relaunch interrupted. Its transcript
+     * never left this phone, so the same Continue/New choice is offered again with nothing to settle:
+     * a killed process never costs the learner the conversation.
+     */
+    private fun restoreOnDeviceContinuation() {
+        if (isRunning || hasContinuation || conversationProvider != ConversationProvider.ON_DEVICE) return
+        val checkpoint = runCatching { json.decodeFromString<ConversationContinuationCheckpoint>(
+            continuationPreferences.getString(continuationKey, null) ?: "") }.getOrNull()
+        val saved = checkpoint?.recoverOnDevice(archive.sessions, language.id)
+            ?: ConversationContinuationPolicy.recoveredOnDeviceSession(archive.sessions, onDeviceSessionIDs,
+                language.id, continuationPreferences.getString(continuationDeclinedKey, null))
+                ?.also(::saveOnDeviceContinuationCheckpoint)
+            ?: return
+        continuationSession = saved; continuationOwnerID = null
+        continuationWasVoice = wasVoice(saved)
+        hasContinuation = true; continuationReady = true; continuationNeedsMinutes = false
+        session = saved; selectedTheme = language.themes.firstOrNull { it.id == saved.themeID }; topicResult = saved.topics.lastOrNull()
+        if (saved.themeID == "current") selectedTheme = topicResult?.let(::currentTheme)
+        state = "ended"; resetJob?.cancel()
+        notice = getApplication<Application>().getString(R.string.notice_continue_on_device_saved)
+    }
+    private fun saveOnDeviceContinuationCheckpoint(saved: SessionRecord) {
+        continuationPreferences.edit().putString(continuationKey, json.encodeToString(
+            kotlinx.serialization.serializer<ConversationContinuationCheckpoint>(),
+            ConversationContinuationCheckpoint(saved.id, "", onDevice = true))).apply()
+    }
+    /**
+     * Continue resumes typed: the saved conversation is reopened with its own transcript, so a
+     * Typed-only Module, an On-Device Model that cannot hear the learner and a conversation that was
+     * typed all carry on instead of meeting a microphone prompt that leads to nothing.
+     */
+    fun continueTypedConversation() {
+        if (isRunning || !hasContinuation) return
+        val continuing = continuationSession ?: return
+        generation++; resetJob?.cancel(); assessmentJob?.cancel(); actionJob?.cancel(); clearLookup()
+        dismissError(); working = false; isMuted = false; meanings.reset()
+        selectedTheme = language.themes.firstOrNull { it.id == continuing.themeID }
+        topicResult = continuing.topics.lastOrNull()
+        if (continuing.themeID == "current") selectedTheme = topicResult?.let(::currentTheme)
+        val resumed = clone(continuing).also { it.endedAt = null; it.endReason = null }
+        voiceSession = false; session = resumed; save(resumed)
+        clearContinuation()
+        notice = null
+        // The length limit runs from the moment of continuing: the transcript already spent the
+        // previous clock, and measuring it again would end the conversation at once.
+        durationBaseline = nowSeconds()
+        state = "active"; startDurationChecks()
     }
     private suspend fun refreshContinuation() {
         val expected = continuationOwnerID ?: return
@@ -159,6 +230,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     var meaningFailed by mutableStateOf(false); private set
     var meaningLimitReached by mutableStateOf(false); private set
     var working by mutableStateOf(false); private set
+    /** The phone is generating a teacher reply: the idle timer waits for it as for a cloud reply. */
+    var answering by mutableStateOf(false); private set
     var isMuted by mutableStateOf(false); private set
     var inputLevel by mutableStateOf(0.0); private set
     var outputLevel by mutableStateOf(0.0); private set
@@ -170,7 +243,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private var lookupJob: Job? = null
     var topicResult by mutableStateOf<TopicBrief?>(null); private set
     var hasKey by mutableStateOf(false); private set
-    val language get() = LanguageRegistry.get(archive.preferences.learningLanguageID)!!
+    val language get() = AndroidLanguages.get(archive.preferences.learningLanguageID)!!
     val learner get() = LearningEngine.project(archive.sessions, language.id, archive.preferences.hiddenWords)
     val isRunning get() = state in listOf("connecting", "active", "closing")
     val isVoiceSession get() = voiceSession
@@ -209,6 +282,16 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     }
     private var reconciliationJob: Job? = null
     var conversationProvider by mutableStateOf(ConversationProvider.PERSONAL_KEY); private set
+    /** Untimed Conversation opt-in: On-Device Model sessions with no conversation-length limit. */
+    private var untimedConversation by mutableStateOf(false)
+    val untimedOnDevice get() = untimedConversation
+    /** Approximate Voice opt-in: a Typed-only Module's teacher replies are read aloud. */
+    private var approximateVoiceEnabled by mutableStateOf(false)
+    val approximateVoice get() = approximateVoiceEnabled
+    /** True only for a module with a stand-in voice, so Roman Konkani never speaks. */
+    val speaksApproximateVoice get() = ApproximateVoicePolicy.speaks(approximateVoiceEnabled, language.id)
+    /** The platform engine, built on the first spoken reply only: most learners never opt in. */
+    private var approximateOutput: OnDeviceSpeechOutput? = null
     var providerIssue by mutableStateOf<ProviderFailureKind?>(null); private set
     var hostedReadiness by mutableStateOf(HostedReadiness()); private set
     private val readiness = HostedReadinessController(viewModelScope,
@@ -219,10 +302,78 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             HostedReadiness(owner.accountID, balance?.readinessMilliseconds ?: 0, enabled,
                 verified = balance != null)
         }, changed = { hostedReadiness = it })
+    private val onDeviceModels = OnDeviceModelController(application, viewModelScope, changed = ::onDeviceChanged,
+        // The Model Runtime holds a model in RAM only for the Conversation Provider that runs it.
+        providerIsOnDevice = { conversationProvider == ConversationProvider.ON_DEVICE })
+    var onDeviceReadiness by mutableStateOf(OnDeviceReadiness()); private set
+    var onDeviceStoredModels by mutableStateOf(emptyList<OnDeviceModel>()); private set
+    /** Whether this phone can hear the learner on the active On-Device Model setup: a text-only
+     * model with no speech recognition alternate cannot, and Talk then stays typed from idle. */
+    var canHearOnDeviceVoice by mutableStateOf(false); private set
+    private fun refreshOnDeviceVoice() { canHearOnDeviceVoice = onDeviceModels.resolvedSpeechInput(language.locale) != null }
+    private fun onDeviceChanged(next: OnDeviceReadiness) {
+        if (next.failure != null && next.failure != onDeviceReadiness.failure) presentError(next.failure)
+        onDeviceReadiness = next; onDeviceStoredModels = onDeviceModels.stored()
+        // Deleting the speech recognition alternate puts the learner back on native audio input, and
+        // deleting a voice model puts its languages back on the phone's built-in voice.
+        onDeviceSpeechInput = onDeviceModels.speechInputEngine()
+        onDeviceTeacherVoices = onDeviceModels.teacherVoices()
+        refreshOnDeviceVoice()
+    }
+    /** The Helpers of an On-Device Model session: strictly offline, never a cloud call. */
+    private val onDeviceTeaching = OnDeviceTeachingClient(onDeviceModels.turn) { language.lookupUnavailableReply }
+    private var onDeviceSessionIDs = emptySet<String>()
+    /** Switches the active On-Device Model: an imported file, or the zero-download system model. */
+    fun selectOnDeviceModel(name: String) { if (!isRunning) onDeviceModels.select(name) }
+    /** The learner's speech-input engine: the active model's native audio input, or the alternate. */
+    var onDeviceSpeechInput by mutableStateOf(onDeviceModels.speechInputEngine()); private set
+    /** Chooses it; a running conversation keeps the microphone it opened with. */
+    fun selectOnDeviceSpeechInput(engine: SpeechInputEngine) {
+        if (!isRunning) onDeviceModels.selectSpeechInput(engine)
+    }
+    /**
+     * The teacher voice of every Language Module on this phone. A language the learner never picked
+     * one for speaks with the phone's built-in voice, which is also what a picked voice that is
+     * missing, deleted or unsupported for that language falls back to.
+     */
+    var onDeviceTeacherVoices by mutableStateOf(onDeviceModels.teacherVoices()); private set
+    /** Chooses the active Language Module's teacher voice; a running conversation keeps its voice. */
+    fun selectOnDeviceTeacherVoice(engine: TeacherVoiceEngine) {
+        if (!isRunning) onDeviceModels.selectTeacherVoice(language.id, engine)
+    }
+    /** Whether this phone offers the zero-download system model: the AICore device probe. */
+    var onDeviceSystemModelAvailable by mutableStateOf(false); private set
+    /** Probed when the model picker opens, so an unsupported phone never sees the row at all. */
+    fun probeOnDeviceSystemModel() {
+        viewModelScope.launch { onDeviceSystemModelAvailable = onDeviceModels.systemModelAvailable() }
+    }
+    /** The warnings for a catalogue download, decided before its multi-gigabyte transfer starts. */
+    fun onDeviceDownloadPlan(model: CataloguedModel) = onDeviceModels.plan(model)
+    /** Downloads a curated model; a refusal or an interruption arrives as a readiness failure. */
+    fun downloadOnDeviceModel(model: CataloguedModel) { if (!isRunning) onDeviceModels.download(model) }
+    /** Downloads a pasted direct link through the same flow as the curated catalogue. */
+    fun downloadOnDeviceModelURL(pasted: String) {
+        if (isRunning) return
+        try { onDeviceModels.download(pasted) }
+        catch (_: Exception) { presentError(getApplication<Application>().getString(R.string.error_on_device_link_invalid)) }
+    }
+    /** Stops one in-flight download; its partial file stays, so a later attempt resumes it, and
+     * every other download keeps running. */
+    fun cancelOnDeviceDownload(fileName: String) { onDeviceModels.cancelDownload(fileName) }
+    /** Deletes a model to reclaim its storage, at once even while other models are downloading; the
+     * active model's session closes first. */
+    fun deleteOnDeviceModel(name: String) { if (!isRunning) onDeviceModels.delete(name) }
     var accountChangeBlocked by mutableStateOf(true); private set
 
-    private val reports = ReportController(viewModelScope,
-        ReportConfiguration.parse(BuildConfig.MANAGED_API_ORIGIN)?.let(::ReportClient))
+    /** Reports stay on this phone: the submission joins the learning archive and its backup, and
+     * no network client takes part. Durability is awaited, so "saved" is only shown once stored. */
+    private val reports = ReportController(viewModelScope, save = { record ->
+        if (!storageReady) throw IllegalStateException("Learning storage is not ready.")
+        val kept = archive.reports.filterNot { it.reportID.equals(record.reportID, ignoreCase = true) }
+        // shortcut: a full report log drops its oldest entry; give the learner a list if reports become visible.
+        archive = archive.copy(reports = (kept + record).takeLast(MAXIMUM_SAVED_REPORTS).toMutableList())
+        persistAndWait()
+    })
     val reportState = reports.state
 
     fun reportUtterance(sessionID: String, passageID: String) {
@@ -240,7 +391,12 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private val recoveredAssessmentIDs = mutableSetOf<String>()
     private val hostedFinalAssessmentJobs = mutableMapOf<String, Job>()
     private var connectionJob: Job? = null
+    /** The live On-Device Model voice conversation, while a session runs on this phone. */
+    private var onDeviceVoice: OnDeviceLiveSession? = null
     private var durationJob: Job? = null
+    /** A conversation's length limit runs from when it started or was continued, never from the
+     * transcript it carries: a continued conversation would otherwise end at once. */
+    private var durationBaseline = 0.0
     private var closeJob: Job? = null
     private var resetJob: Job? = null
     private var assessmentJob: Job? = null
@@ -249,7 +405,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         retryDelay = HostedHelperRetry::automaticDelay, stream = { request, onText -> translateMeaning(request, onText) }) { request -> translateMeaning(request) }
     private suspend fun translateMeaning(request: MeaningRequest, onText: ((String) -> Unit)? = null): MeaningResult {
         if (archive.preferences.aiConsentVersion != 1) throw IllegalStateException("AI processing consent is required.")
-        val module = LanguageRegistry.get(request.learningLanguageID) ?: throw IllegalStateException("Unsupported language.")
+        val module = AndroidLanguages.get(request.learningLanguageID) ?: throw IllegalStateException("Unsupported language.")
         if (request.sessionID in hostedSessionIDs && request.translationInput.toByteArray(Charsets.UTF_8).size > 24_576) throw MeaningInputLimitException()
         val result = teaching(request.sessionID, HelperPurpose.MEANING, request.cacheKey,
             TeachingPolicy.translation(module, request.meaningLanguage), request.translationInput, onText = onText)
@@ -277,13 +433,24 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 archive = loaded.first.archive
                 val providers = providerStore.read(if (loaded.second) ConversationProvider.PERSONAL_KEY else ConversationProvider.HOSTED_MINUTES)
                 hostedSessionIDs = providers.hostedIDs
+                // An imported backup carries On-Device Model provenance, so rebuild it too.
+                onDeviceSessionIDs = providers.onDeviceIDs +
+                    loaded.first.archive.sessions.filter { it.providerID == ON_DEVICE_PROVIDER_ID }.map { it.id }
                 pendingHostedOwnerID = providers.pendingOwnerID
                 accountChangeBlocked = providers.pendingOwnerID != null
                 guests?.recoverAcknowledgedOwnerAtStartup(pendingHostedOwnerID,
                     clear = { owner -> clearAcknowledgedGuestMarker(owner) },
                     onFailure = { presentError(getApplication<Application>().getString(R.string.error_guest_secure_storage_unavailable)) })
                 conversationProvider = providers.selection
-                finalAssessmentTickets = ConversationProviderPolicy.recoveryTickets(loaded.first.finalAssessments, hostedSessionIDs)
+                untimedConversation = providers.untimedOnDevice
+                // Restored before any conversation starts, so an opt-in survives an app restart.
+                approximateVoiceEnabled = providers.approximateVoice
+                // The Model Runtime's RAM follows the explicit choice: On-Device Model loads the
+                // active model, any other provider keeps only its stored selection.
+                if (providers.selection == ConversationProvider.ON_DEVICE) onDeviceModels.ensureLoaded()
+                else onDeviceModels.refresh()
+                restoreOnDeviceContinuation()
+                finalAssessmentTickets = ConversationProviderPolicy.recoveryTickets(loaded.first.finalAssessments, hostedSessionIDs, onDeviceSessionIDs)
                 hasKey = loaded.second
                 storageReady = true
                 recoverFinalAssessments()
@@ -315,19 +482,9 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        transport.onEvent = { event ->
-            try { handle(event) }
-            catch (_: IllegalArgumentException) { notice = getApplication<Application>().getString(R.string.notice_invalid_voice_update) }
-            catch (_: IllegalStateException) { notice = getApplication<Application>().getString(R.string.notice_invalid_voice_update) }
-        }
+        transport.onEvent = ::deliver
         transport.onFailure = { fail(it) }
-        transport.onLevels = { input, output ->
-            inputLevel = input; outputLevel = output
-            if (state == "active" && voiceSession) {
-                if (input > 0.03) activity.inputActive(activityNow())
-                if (output > 0.03) activity.assistantActive(activityNow())
-            }
-        }
+        transport.onLevels = ::applyLevels
         meanings.onChange = { meaning = meanings.text; translating = meanings.isLoading; meaningFailed = meanings.error != null; meaningLimitReached = meanings.error is MeaningInputLimitException }
         meanings.onResult = { request, result ->
             if (session?.id == request.sessionID) updateSession {
@@ -339,6 +496,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             val current = archive.sessions.firstOrNull { it.id == snapshot.id }
             val ticket = finalAssessmentTickets.firstOrNull { it.matches(snapshot, passage) }
             if (snapshot.id in hostedSessionIDs) false
+            // An On-Device Model session keeps no recovery ledger and needs no key: its model
+            // answers the final assessment now, or the passage stays honestly unassessed.
+            else if (snapshot.id in onDeviceSessionIDs) storageReady && onDeviceReadiness.ready &&
+                archive.preferences.aiConsentVersion == 1 && current != null
             else if (!storageReady || !hasKey || archive.preferences.aiConsentVersion != 1 || current == null ||
                 ticket == null || !FinalAssessmentRecovery.canAttempt(ticket, current, nowSeconds())) false
             else {
@@ -358,8 +519,11 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** A recovered final assessment is a cloud Helper paid by the learner's own key, so it runs only
+     * while Personal Key is the chosen provider: never on its own for On-Device Model or Mural Minutes. */
     private fun recoverFinalAssessments() {
-        if (!storageReady || !hasKey || archive.preferences.aiConsentVersion != 1) return
+        if (!storageReady || !hasKey || archive.preferences.aiConsentVersion != 1 ||
+            conversationProvider != ConversationProvider.PERSONAL_KEY) return
         val remaining = FinalAssessmentRecovery.MAX_RECOVERED_PER_LAUNCH - recoveredAssessmentIDs.size
         if (remaining <= 0) return
         FinalAssessmentRecovery.recover(archive.sessions, finalAssessmentTickets, nowSeconds())
@@ -387,7 +551,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         completion.await()
     }
     private fun save(s: SessionRecord) {
-        finalAssessmentTickets = ConversationProviderPolicy.enqueueRecovery(s, finalAssessmentTickets, hostedSessionIDs)
+        finalAssessmentTickets = ConversationProviderPolicy.enqueueRecovery(s, finalAssessmentTickets, hostedSessionIDs, onDeviceSessionIDs)
         archive = archive.copy(sessions = (archive.sessions.filterNot { it.id == s.id } + clone(s)).toMutableList())
         persist()
     }
@@ -412,6 +576,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         error = message; errorNeedsKeySetup = needsKeySetup; errorNeedsAccountSignIn = false
     }
     private fun presentError(e: Throwable, @StringRes fallback: Int) {
+        if (e is ModelRuntimeException) android.util.Log.e("MuralOnDevice", "On-device runtime error: ${e.message}", e)
         if (conversationProvider == ConversationProvider.PERSONAL_KEY && e is APIClient.APIException.Http)
             providerIssue = e.kind
         presentError(resolveMessage(e, fallback), errorNeedsKeySetup(e))
@@ -423,6 +588,19 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             presentError(getApplication<Application>().getString(R.string.error_accept_ai_consent)); return false
         }
         val currentHosted = session?.id in hostedSessionIDs
+        // An On-Device Model conversation needs its model, never a key or a minute balance.
+        if (!currentHosted && session?.id !in onDeviceSessionIDs &&
+            conversationProvider == ConversationProvider.ON_DEVICE && !onDeviceReadiness.ready) {
+            // A learner mid-download or mid-load is told which of the two it is, and never pointed
+            // at another Conversation Provider.
+            val onDevice = onDeviceReadiness
+            presentError(getApplication<Application>().getString(when {
+                onDevice.downloads.isNotEmpty() -> R.string.error_on_device_downloading
+                onDevice.preparing -> R.string.error_on_device_preparing
+                else -> R.string.error_on_device_model_needed
+            }))
+            return false
+        }
         if (!currentHosted && conversationProvider == ConversationProvider.PERSONAL_KEY && !hasKey) {
             presentError(getApplication<Application>().getString(R.string.error_missing_key), needsKeySetup = true); return false
         }
@@ -437,7 +615,32 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             try { providerStore.select(provider) }
             catch (_: Exception) { presentError(getApplication<Application>().getString(R.string.provider_preference_save_failed)) }
         }
-        if (provider == ConversationProvider.HOSTED_MINUTES) refreshHostedReadiness()
+        // Choosing Mural Minutes checks its readiness; choosing another provider clears a minute
+        // balance that is no longer the learner's business, and probes nothing.
+        refreshHostedReadiness()
+        // Choosing the provider that pays for them resumes any final assessment still owed to a
+        // Personal Key conversation; another provider leaves the queue alone.
+        recoverFinalAssessments()
+        // Switching to On-Device Model loads the active model into the Model Runtime; switching away
+        // releases that RAM and keeps the selection, so a cloud provider never pays for a held model.
+        if (provider == ConversationProvider.ON_DEVICE) onDeviceModels.ensureLoaded() else onDeviceModels.unload()
+    }
+    /** Turns the Untimed Conversation option on or off; it reaches On-Device Model sessions only. */
+    fun setUntimedOnDevice(enabled: Boolean) {
+        untimedConversation = enabled
+        viewModelScope.launch {
+            try { providerStore.setUntimedOnDevice(enabled) }
+            catch (_: Exception) { presentError(getApplication<Application>().getString(R.string.provider_preference_save_failed)) }
+        }
+    }
+    /** Turns the Approximate Voice on or off; turning it off stops a reply already being read. */
+    fun setApproximateVoice(enabled: Boolean) {
+        approximateVoiceEnabled = enabled
+        if (!enabled) stopApproximateVoice()
+        viewModelScope.launch {
+            try { providerStore.setApproximateVoice(enabled) }
+            catch (_: Exception) { presentError(getApplication<Application>().getString(R.string.provider_preference_save_failed)) }
+        }
     }
     /** A source preview never creates a hosted lease or changes who pays. */
     suspend fun checkHostedBalanceForSwitch(): Long? {
@@ -461,6 +664,12 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         if (!account.busy) refreshHostedReadiness()
     }
     fun refreshHostedReadiness() {
+        // Zero server telemetry: a readiness probe belongs to Mural Minutes. It never runs on its
+        // own for another Conversation Provider, so a launch, a foreground return or a preference
+        // change reaches no server while Personal Key or On-Device Model is the learner's choice.
+        if (!ConversationProviderPolicy.consumesMinutes(conversationProvider)) {
+            readiness.selectAccount(null, false); return
+        }
         if (selectedAccount.busy || !storageReady) return
         accessJob?.cancel()
         accessJob = viewModelScope.launch {
@@ -477,7 +686,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     readiness.selectAccount(member.accountID, false)
                     readiness.refresh()
                 } else {
-                    if (archive.preferences.aiConsentVersion != 1 || conversationProvider != ConversationProvider.HOSTED_MINUTES) {
+                    if (archive.preferences.aiConsentVersion != 1) {
                         readiness.selectAccount(null, false); return@launch
                     }
                     guests?.acquire()
@@ -493,7 +702,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun dismissMinuteAccess() { showMinuteAccess = false }
     fun needsMinuteAccess(): Boolean {
-        if (conversationProvider != ConversationProvider.HOSTED_MINUTES || isRunning) return false
+        if (!ConversationProviderPolicy.consumesMinutes(conversationProvider) || isRunning) return false
         if (hostedReadiness.ready && !selectedAccount.busy) return false
         showMinuteAccess = true; refreshHostedReadiness(); return true
     }
@@ -558,12 +767,21 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private fun binding(lease: HostedAPIClient.HostedLease) = HostedConversationBindings.Lease(
         lease.sessionID, lease.teaching, lease::requestClose, lease::status, lease.deadlineMilliseconds)
 
+    /** The creating session, or the explicit selection when none exists, decides what answers offline. */
+    private fun answersOnDevice(id: String?) = id in onDeviceSessionIDs ||
+        (id == null && conversationProvider == ConversationProvider.ON_DEVICE)
+
     /** The creating session, rather than the currently selected settings option, chooses every helper. */
     private suspend fun teaching(localID: String?, purpose: HelperPurpose, logicalID: String,
         instructions: String, input: String, schema: JsonObject? = null, search: Boolean = false, onText: ((String) -> Unit)? = null): APIResult {
         if (archive.preferences.aiConsentVersion != 1) throw HostedFailure.Unavailable
         if (localID != null && localID in hostedSessionIDs) {
             return hostedBindings.respond(localID, purpose, logicalID, instructions, input, schema, search, onText)
+        }
+        // The creating On-Device Model session answers every Helper on the phone.
+        if (answersOnDevice(localID)) {
+            return if (onText != null && purpose == HelperPurpose.MEANING) onDeviceTeaching.streamMeaning(instructions, input, onText)
+            else onDeviceTeaching.respond(instructions, input, schema, search, purpose)
         }
         if (localID == null && conversationProvider == ConversationProvider.HOSTED_MINUTES) throw HostedFailure.Unavailable
         return if (onText != null && purpose == HelperPurpose.MEANING) api.streamMeaning(instructions, input, onText)
@@ -687,7 +905,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     }
     fun updatePreferences(preferences: Preferences) {
         if (isRunning || !storageReady) return
-        if (LanguageRegistry.get(preferences.learningLanguageID) == null || preferences.meaningLanguage !in MeaningLanguages.all || preferences.sessionMinutes !in 1..60) return
+        if (AndroidLanguages.get(preferences.learningLanguageID) == null || preferences.meaningLanguage !in MeaningLanguages.all || preferences.sessionMinutes !in 1..60) return
         val languageChanged = preferences.learningLanguageID != language.id
         actionJob?.cancel(); clearLookup(); working = false
         if (preferences.aiConsentVersion != 1) {
@@ -697,10 +915,12 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         generation++; meanings.reset()
         if (languageChanged) resetConversation()
         archive = archive.copy(preferences = preferences.copy(interests = preferences.interests.take(500)))
+        // Another Language Module can be one this phone's speech recognition alternate does not hear.
+        refreshOnDeviceVoice()
         persist(); scheduleTranslation(); recoverFinalAssessments(); refreshHostedReadiness()
     }
     fun selectLanguage(id: String) {
-        if (!isRunning && LanguageRegistry.get(id) != null) updatePreferences(archive.preferences.copy(learningLanguageID = id))
+        if (!isRunning && AndroidLanguages.get(id) != null) updatePreferences(archive.preferences.copy(learningLanguageID = id))
     }
     private var startingWithHistory = false
     fun chooseTheme(theme: ConversationTheme?) {
@@ -719,7 +939,11 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         meanings.reset()
         if (archive.preferences.meaningVisible) scheduleTranslation()
     }
-    fun toggleMute() { if (state == "active" && voiceSession) { isMuted = !isMuted; transport.mute(isMuted) } }
+    fun toggleMute() {
+        if (state != "active" || !voiceSession) return
+        isMuted = !isMuted
+        onDeviceVoice?.mute(isMuted) ?: transport.mute(isMuted)
+    }
     fun help() {
         if (state != "active") return
         if (voiceSession) { activity.learnerEngaged(activityNow()); inactivitySeconds = null; conversationPace.askForHelp(session?.passages?.lastOrNull { it.speaker == Speaker.user }); command("instructions", conversationPace.instruction); command("instructions", TeachingPolicy.help(language)); notice = getApplication<Application>().getString(R.string.notice_help_simpler) }
@@ -737,6 +961,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                         it.append(Fragment(speaker = Speaker.assistant, text = result.text, startMS = offset, endMS = offset + 1))
                         addUsage(it, result.usage)
                     }
+                    // The teacher's answer is now final text: read it aloud if the learner opted in.
+                    speakApproximateVoice(result.text)
                     scheduleTranslation()
                 } catch (_: CancellationException) { }
                 catch (e: Exception) { if (token == generation) presentError(e, R.string.error_help_failed) }
@@ -751,19 +977,44 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         voiceSession = voice
         val record = SessionRecord(id = id, languageID = language.id, themeID = selectedTheme?.id, title = selectedTheme?.title ?: language.defaultTitle)
         topicResult?.takeIf { it.languageID == language.id && selectedTheme?.id == "current" }?.let { record.topics += it }
+        if (conversationProvider == ConversationProvider.ON_DEVICE) {
+            // Session Provenance, recorded once and never rewritten. No remote usage can arrive
+            // for an offline session, so its local counts are final.
+            record.providerID = ON_DEVICE_PROVIDER_ID
+            record.usageFinal = true
+            onDeviceSessionIDs = onDeviceSessionIDs + id
+            // shortcut: best-effort store write; providerID in the archive rebuilds this set at startup.
+            viewModelScope.launch { runCatching { providerStore.markOnDevice(id) } }
+        }
+        durationBaseline = record.startedAt
         session = record; save(record)
     }
     fun start() {
+        // A Typed-only Module has no voice on any provider: never ask for the microphone, never open
+        // a voice session. Its conversation starts through sendTyped().
+        if (language.isTypedOnly) return
         if (!inForeground || isRunning || !cloudReady()) return
         if (hasContinuation && !continuationReady) { reconcileHostedSessions(); refreshHostedReadiness(); return }
         val continuing = continuationSession
         val continuingOwner = continuationOwnerID
         val choice = conversationProvider
+        // Voice Talk on the phone: the learner's speech goes to the active model and the phone's own
+        // text-to-speech speaks the streamed reply. No network call is made, and no cloud provider,
+        // key or minute balance takes part.
+        if (choice == ConversationProvider.ON_DEVICE) { startOnDeviceVoice(continuing); return }
+        // An Android-first Language Module (Portuguese Portugal, Japanese) has no hosted voice yet:
+        // `services/api/src/live-provider.ts` does not list its locale. Refuse it here, before the
+        // foreground service and before any provider call, and name the two providers that can —
+        // never switch the learner's provider for them.
+        if (choice == ConversationProvider.HOSTED_MINUTES && LanguageRegistry.all.none { it.locale == language.locale }) {
+            presentError(getApplication<Application>()
+                .getString(R.string.hosted_language_unsupported, language.settingsTitle)); return
+        }
         if (choice == ConversationProvider.HOSTED_MINUTES && accountChangeBlocked) {
             presentError(getApplication<Application>().getString(R.string.hosted_checking_previous))
             reconcileHostedSessions(); return
         }
-        if (!ConversationProviderPolicy.canStart(choice, hasKey, hostedReadiness)) {
+        if (!ConversationProviderPolicy.canStart(choice, hasKey, hostedReadiness, onDeviceReadiness)) {
             if (choice == ConversationProvider.HOSTED_MINUTES) {
                 showMinuteAccess = true; refreshHostedReadiness()
             } else presentError(getApplication<Application>().getString(R.string.error_missing_key), true)
@@ -823,6 +1074,54 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
     }
+    /**
+     * Opens a voice conversation on this phone. The learner's speech has to reach the model: through
+     * its own native audio input, or through the downloaded speech recognition alternate, which also
+     * lets a text-only model hear. With neither, a voice session is honestly refused and never
+     * substituted by another provider — typed Talk keeps working.
+     */
+    private fun startOnDeviceVoice(continuing: SessionRecord?) {
+        val app = getApplication<Application>()
+        // Resolved against the active Language Module's locale, so a speech recognition alternate
+        // that does not hear this language (Parakeet for Mandarin or Japanese) falls back honestly.
+        val speechEngine = onDeviceModels.resolvedSpeechInput(language.locale)
+        if (speechEngine == null) {
+            presentError(app.getString(R.string.error_on_device_no_audio_input)); return
+        }
+        // The same microphone gate the cloud transport applies, so a revoked permission is an
+        // honest refusal instead of a silent session.
+        if (app.checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            presentError(app.getString(R.string.error_transport_microphone)); return
+        }
+        newSession(true); state = "connecting"
+        val id = session!!.id
+        try {
+            // The same foreground service holds the microphone and playback as for cloud voice.
+            VoiceConversationService.start(app, id) { end("Ended by you") }
+        } catch (error: Exception) {
+            fail(error, R.string.error_voice_connect_failed); return
+        }
+        val module = language
+        val instructions = TeachingPolicy.voice(module, learner, selectedTheme, archive.preferences.interests, archive.preferences.meaningLanguage)
+        val history = ConversationHistory.messages(continuing ?: session)
+        startingWithHistory = history.isNotEmpty()
+        val onDevice = OnDeviceLiveSession(viewModelScope, onDeviceModels.turn,
+            onDeviceModels.speechInput(speechEngine),
+            // The teacher's voice: the learner's open-weight pick for this Language Module, or the
+            // phone's built-in voice, which a missing or failing pick falls back to sentence by sentence.
+            onDeviceModels.speechOutput(module.id, module.locale),
+            // The model calls back on the engine's own thread; events land on the main one in order.
+            onEvent = { event -> viewModelScope.launch { deliver(event) } },
+            onLevels = ::applyLevels,
+            onBusy = { answering = it },
+            onFailure = { error -> if (session?.id == id && isRunning) fail(error, R.string.error_voice_connect_failed) })
+        onDeviceVoice = onDevice
+        // Only a native audio input turn needs the model to report what it heard: an alternate
+        // already transcribed the learner, so its turns carry no <heard> rule overhead.
+        onDevice.start(instructions, module.locale,
+            nativeAudioInput = speechEngine == SpeechInputEngine.NATIVE_AUDIO, history = history)
+    }
     fun end(reason: String = "Ended by you") {
         if (state !in listOf("active", "connecting")) return
         val connecting = state == "connecting"
@@ -831,7 +1130,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         delegations.values.toList().forEach { it.cancel() }; delegations.clear(); working = false
         updateSession { it.endReason = reason }
         if (!voiceSession || connecting) { finish(false); return }
-        transport.close()
+        // A local conversation closes at once; a cloud one keeps the existing five-second guard.
+        onDeviceVoice?.close() ?: transport.close()
         closeJob = viewModelScope.launch { delay(5000); if (state == "closing") finish(false) }
     }
     fun background() {
@@ -851,9 +1151,12 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         connectionJob?.cancel(); durationJob?.cancel(); closeJob?.cancel(); assessmentJob?.cancel()
         actionJob?.cancel(); clearLookup(); languageCheckJob?.cancel()
         delegations.values.toList().forEach { it.cancel() }; delegations.clear()
+        onDeviceVoice?.close(); onDeviceVoice = null
+        stopApproximateVoice()
         transport.disconnect(); inputLevel = 0.0; outputLevel = 0.0; working = false; isMuted = false
+        answering = false
         VoiceConversationService.stop(getApplication(), session?.id)
-        updateSession { it.endedAt = nowSeconds(); it.usageFinal = final }
+        updateSession { it.endedAt = nowSeconds(); it.usageFinal = final || it.id in onDeviceSessionIDs }
         state = "ended"
         notice = when (session?.endReason) {
             "Inactivity" -> getApplication<Application>().getString(R.string.notice_ended_inactivity)
@@ -862,13 +1165,21 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (freeBoundaryOwnerID != null && session?.endReason in listOf("Time limit", "Reserved conversation time ended")) {
             continuationSession = session; continuationOwnerID = freeBoundaryOwnerID
-            hasContinuation = true; continuationReady = false
+            hasContinuation = true; continuationReady = false; continuationWasVoice = voiceSession
             session?.let { saved ->
                 continuationPreferences.edit().putString(continuationKey, json.encodeToString(
                     kotlinx.serialization.serializer<ConversationContinuationCheckpoint>(),
                     ConversationContinuationCheckpoint(saved.id, freeBoundaryOwnerID!!))).apply()
             }
             notice = getApplication<Application>().getString(R.string.notice_continue_settling)
+        } else if (ConversationContinuationPolicy.reachedOnDeviceTimeLimit(session?.id in onDeviceSessionIDs, session?.endReason)) {
+            // The identical Continue/New choice, with nothing to settle: an On-Device Model
+            // conversation consumed no minutes, so it is ready to continue at once. Its checkpoint
+            // survives process death, so a low-memory kill cannot lose the conversation either.
+            continuationSession = session; continuationOwnerID = null
+            hasContinuation = true; continuationReady = true; continuationNeedsMinutes = false
+            continuationWasVoice = voiceSession
+            session?.let(::saveOnDeviceContinuationCheckpoint)
         }
         session?.let {
             if (it.id in hostedSessionIDs) {
@@ -894,17 +1205,57 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     }
     private fun command(kind: String, content: String, delegationID: String? = null): Boolean {
         if (state != "active" || !voiceSession) return false
+        // An on-device conversation has no data channel: an instruction is a turn of its own model,
+        // and no delegation ever reaches a client offline.
+        onDeviceVoice?.let { onDevice ->
+            return onDevice.command(kind, content)
+                .also { if (!it) notice = getApplication<Application>().getString(R.string.notice_update_send_failed) }
+        }
         return transport.send(buildJsonObject {
             put("type", "session.$kind.append"); put("event_id", UUID.randomUUID().toString())
             put("delegation_id", delegationID?.let(::JsonPrimitive) ?: JsonNull); put("content", content.take(1000))
         }).also { if (!it) notice = getApplication<Application>().getString(R.string.notice_update_send_failed) }
     }
+    /** One provider event, from the cloud transport or from the local voice conversation alike. */
+    private fun deliver(event: JsonObject) {
+        try { handle(event) }
+        catch (_: IllegalArgumentException) { notice = getApplication<Application>().getString(R.string.notice_invalid_voice_update) }
+        catch (_: IllegalStateException) { notice = getApplication<Application>().getString(R.string.notice_invalid_voice_update) }
+    }
+    /** The orb's two energies, and the activity the idle timer is built from. */
+    private fun applyLevels(input: Double, output: Double) {
+        inputLevel = input; outputLevel = output
+        if (state == "active" && voiceSession) {
+            if (input > 0.03) activity.inputActive(activityNow())
+            if (output > 0.03) activity.assistantActive(activityNow())
+        }
+    }
+    /**
+     * The Approximate Voice: an already generated typed teacher reply is read aloud through the
+     * same output a voice conversation uses, sentence by sentence. Nothing is spoken unless the
+     * learner opted in for a module that has a stand-in voice, so the engine is created lazily.
+     */
+    // shortcut: a typed conversation holds no foreground service, so backgrounding stops the
+    // read-aloud exactly as it already ends the conversation; upgrade if learners report cut-off replies.
+    internal fun speakApproximateVoice(text: String) {
+        if (!speaksApproximateVoice) return
+        val locale = ApproximateVoicePolicy.localeTags[language.id] ?: return
+        val output = approximateOutput
+            ?: PlatformSpeechOutput(getApplication<Application>()).also { approximateOutput = it }
+        SentenceChunker.segment(text, isComplete = true).forEachIndexed { index, sentence ->
+            output.speak(sentence, locale, queueAdd = index > 0)
+        }
+    }
+    /** Silences a reply still being read — on opt-out and on [finish], which already ends the session. */
+    private fun stopApproximateVoice() { approximateOutput?.close(); approximateOutput = null }
     private fun handle(event: JsonObject) {
         if (session == null || !isRunning) return
         when (event["type"]?.jsonPrimitive?.content) {
             "mural.session.created" -> updateSession { it.providerID = (event["session"] as? JsonObject)?.get("id")?.jsonPrimitive?.content; it.voiceSeconds = 15.0 }
             "session.started" -> if (state == "connecting") {
+                declineOnDeviceContinuation()
                 continuationSession = null; continuationOwnerID = null; hasContinuation = false; continuationReady = false
+                continuationWasVoice = false
                 continuationPreferences.edit().remove(continuationKey).apply()
                 state = "active"; activity = ConversationActivity(activityNow()); conversationPace = ConversationPace(); inactivitySeconds = null
                 if (conversationProvider == ConversationProvider.PERSONAL_KEY) providerIssue = null
@@ -954,11 +1305,13 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                 if (current.id in hostedSessionIDs && hostedBindings.reachedDeadline(current.id)) {
                     updateSession { it.endReason = "Reserved conversation time ended" }; finish(false); break
                 }
-                if (nowSeconds() - current.startedAt > archive.preferences.sessionMinutes * 60) {
+                // An Untimed Conversation never ends here: the idle end and the manual end still do.
+                if (ConversationProviderPolicy.endsForDuration(current.id in onDeviceSessionIDs, untimedOnDevice,
+                        nowSeconds() - durationBaseline, archive.preferences.sessionMinutes)) {
                     notice = getApplication<Application>().getString(R.string.notice_time_limit_reached); end("Time limit"); break
                 }
                 inactivitySeconds = null
-                if (voiceSession) when (val next = activity.tick(activityNow(), isMuted, working || delegations.isNotEmpty())) {
+                if (voiceSession) when (val next = activity.tick(activityNow(), isMuted, working || delegations.isNotEmpty() || answering)) {
                     ConversationActivity.Action.CheckIn -> command("instructions", TeachingPolicy.checkIn(language))
                     is ConversationActivity.Action.Warning -> inactivitySeconds = next.seconds
                     ConversationActivity.Action.End -> { notice = getApplication<Application>().getString(R.string.notice_ended_inactivity); end("Inactivity"); break }
@@ -978,7 +1331,11 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         val current = session ?: return
         val passage = current.passages.lastOrNull { it.speaker == Speaker.assistant } ?: return
         val request = MeaningRequest(current.id, passage, current.languageID, archive.preferences.meaningLanguage)
-        meanings.update(request, current.translations[request.cacheKey], utteranceComplete, conversationEnded = state == "ended")
+        // An On-Device Model voice reply speaks one fragment per sentence chunk, so its meaning keeps
+        // pace with the speech. Cloud providers and a typed conversation keep the paced whole passage.
+        val spoken = if (voiceSession && current.id in onDeviceSessionIDs) passage.fragments.map { it.text } else emptyList()
+        meanings.update(request, current.translations[request.cacheKey], utteranceComplete,
+            conversationEnded = state == "ended", sentences = spoken)
     }
     fun retryMeaning() { scheduleTranslation(); meanings.retry() }
     private fun checkLanguage() {
@@ -1018,12 +1375,19 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     }
     private suspend fun requestAssessment(snapshot: SessionRecord, passage: Passage): FinalAssessmentResult {
         if (archive.preferences.aiConsentVersion != 1) throw IllegalStateException("AI processing consent is required.")
-        val module = LanguageRegistry.get(snapshot.languageID) ?: throw IllegalStateException("Unsupported language.")
+        val module = AndroidLanguages.get(snapshot.languageID) ?: throw IllegalStateException("Unsupported language.")
+        val onDevice = answersOnDevice(snapshot.id)
         val result = teaching(snapshot.id, HelperPurpose.ASSESSMENT, passage.revisionKey,
             TeachingPolicy.assessment(module), helperContext(snapshot, passage), assessmentSchema(module.id))
-        val decoded = json.decodeFromString<AssessmentResponse>(result.text)
-        val proposal = Assessment(passage.id, passage.revisionKey, decoded.outcome, decoded.suggestedLevel, decoded.nextGoal, decoded.capability, decoded.words, context = snapshot.themeID ?: "free", textAssemblyVersion = 2)
-        return FinalAssessmentResult(snapshot.id, snapshot.languageID, proposal, result.usage.input, result.usage.output, result.usage.searches)
+        // An On-Device Model reply is parsed defensively; a cloud reply keeps its strict decode.
+        val proposal = if (onDevice) OnDeviceAssessmentExtractor.proposal(result.text)
+            ?: throw ModelRuntimeException("The On-Device Model returned no usable assessment.")
+        else json.decodeFromString<AssessmentResponse>(result.text)
+            .let { AssessmentProposal(it.outcome, it.suggestedLevel, it.nextGoal, it.capability, it.words) }
+        val assessment = Assessment(passage.id, passage.revisionKey, proposal.outcome, proposal.suggestedLevel,
+            proposal.nextGoal, proposal.capability, proposal.words,
+            context = ConversationProviderPolicy.assessmentContext(onDevice, snapshot.themeID), textAssemblyVersion = 2)
+        return FinalAssessmentResult(snapshot.id, snapshot.languageID, assessment, result.usage.input, result.usage.output, result.usage.searches)
     }
     /** Hosted finalization awaits the original helper for its remaining lease window, without entering BYOK recovery. */
     private fun finishHostedAssessment(snapshot: SessionRecord) {
@@ -1076,6 +1440,9 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     private fun delegate(id: String) {
         if (state != "active" || delegations.containsKey(id)) return
         val sessionID = session?.id ?: return
+        // The delegation Helper is a web search, so an On-Device Model session never offers it:
+        // no model and no network call, only the language's existing honest refusal.
+        if (answersOnDevice(sessionID)) { command("commentary", language.lookupUnavailableReply, id); return }
         delegations[id] = viewModelScope.launch {
             try {
                 delay(500)
@@ -1096,7 +1463,11 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         if (clean.isEmpty() || working || state in listOf("connecting", "closing") || !cloudReady()) return
         if (state != "active") {
             if (conversationProvider == ConversationProvider.HOSTED_MINUTES) {
-                presentError(getApplication<Application>().getString(R.string.hosted_typed_start)); return
+                // Mural minutes carry voice leases only, and a Typed-only Module has no voice at all.
+                // The provider is never switched for the learner: name the two that can type.
+                if (language.isTypedOnly) typedReplyError = getApplication<Application>().getString(R.string.hosted_typed_only_provider)
+                else presentError(getApplication<Application>().getString(R.string.hosted_typed_start))
+                return
             }
             newSession(false); state = "active"; startDurationChecks()
         }
@@ -1108,7 +1479,9 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         if (voiceSession) { activity.learnerEngaged(activityNow()); inactivitySeconds = null }; working = true
         actionJob = viewModelScope.launch {
             try {
-                val instructions = if (voiceSession) TeachingPolicy.typedReply(language) else TeachingPolicy.voice(language, learner, selectedTheme, archive.preferences.interests, archive.preferences.meaningLanguage) + "\n" + TeachingPolicy.typedReply(language)
+                // The current-topic theme must never promise a delegated, source-backed lookup offline.
+                val offlineTopic = if (answersOnDevice(id) && selectedTheme?.id == "current") "\n" + OnDeviceTeachingRules.offlineCurrentTopic else ""
+                val instructions = if (voiceSession) TeachingPolicy.typedReply(language) else TeachingPolicy.voice(language, learner, selectedTheme, archive.preferences.interests, archive.preferences.meaningLanguage) + "\n" + TeachingPolicy.typedReply(language) + offlineTopic
                 val result = teaching(id, HelperPurpose.TYPED_REPLY, UUID.randomUUID().toString(), instructions, helperContext(draft))
                 if (token != generation || session?.id != id || state != "active") return@launch
                 updateSession { addUsage(it, result.usage) }
@@ -1122,6 +1495,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
                     updateSession { it.append(fragment) }
                     val end = ((nowSeconds() - session!!.startedAt) * 1000).toInt().coerceAtLeast(offset + 2)
                     updateSession { it.append(Fragment(speaker = Speaker.assistant, text = result.text, startMS = end, endMS = end + 1)) }
+                    // The teacher's answer is now final text: read it aloud if the learner opted in.
+                    speakApproximateVoice(result.text)
                     scheduleTranslation()
                 }
                 typedRepliesSent++
@@ -1158,6 +1533,10 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     fun currentTopic(query: String) {
         if (query.isBlank() || working || !cloudReady()) return
         archive.sessions.filter { it.languageID == language.id }.flatMap { it.topics }.firstOrNull { it.query.equals(query.trim(), true) && it.isFresh }?.let { topicResult = it; return }
+        // A sourced current topic needs the web: an On-Device Model session makes no network call.
+        if (answersOnDevice(session?.id)) {
+            presentError(getApplication<Application>().getString(R.string.error_topic_offline)); return
+        }
         val token = generation; val module = language; working = true; topicResult = null
         actionJob = viewModelScope.launch {
             try {
@@ -1218,6 +1597,8 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
         archive = archive.copy(sessions = mutableListOf(), preferences = archive.preferences.copy(hiddenWords = emptyList())); persist()
     }
     fun exportData(): String = ArchiveCodec.encode(archive)
+    /** Imports a learner-chosen `.litertlm` file as the active On-Device Model. */
+    fun importOnDeviceModel(uri: android.net.Uri) { onDeviceModels.importModel(uri) }
     fun importData(data: String): Boolean {
         if (isRunning || !storageReady) return false
         return try { archive = ArchiveCodec.merge(archive, prepareImportedArchive(data)); persist(); notice = getApplication<Application>().getString(R.string.notice_backup_imported); true }
@@ -1226,6 +1607,7 @@ class MuralViewModel(application: Application) : AndroidViewModel(application) {
     override fun onCleared() {
         if (isRunning) finish(false)
         VoiceConversationService.stop(getApplication(), session?.id)
+        onDeviceModels.close()
         hostedBindings.disableHelpers(); transport.disconnect(); super.onCleared()
     }
 }

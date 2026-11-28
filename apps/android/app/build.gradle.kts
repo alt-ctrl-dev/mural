@@ -78,7 +78,10 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true; buildConfig = true }
-    packaging { resources.excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+    packaging {
+        resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        jniLibs { pickFirsts.add("**/liblitertlm_jni.so") }
+    }
     testOptions { unitTests.isReturnDefaultValues = true }
 }
 tasks.withType<Test>().configureEach {
@@ -86,6 +89,14 @@ tasks.withType<Test>().configureEach {
         .withPropertyName("crossPlatformFixtures")
         .withPathSensitivity(PathSensitivity.RELATIVE)
 }
+kotlin {
+    compilerOptions {
+        // litertlm-android 0.18.1 ships Kotlin metadata 2.4.0; read it from Kotlin 2.2
+        // (same flag the Google AI Edge Gallery ships with).
+        freeCompilerArgs.add("-Xskip-metadata-version-check")
+    }
+}
+
 dependencies {
     implementation("androidx.core:core-ktx:1.16.0")
     implementation("androidx.activity:activity-compose:1.10.1")
@@ -100,12 +111,21 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
+    // 1.11.0 is what genai-common pulls in transitively; declaring it keeps coroutines-test aligned.
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
+    // The AICore Model Runtime: the ML Kit GenAI Prompt API serves the system Gemini Nano.
+    // Both AARs declare minSdkVersion 26, so the app's compatibility floor stays unchanged.
+    implementation("com.google.mlkit:genai-prompt:1.0.0-beta5")
+    implementation("com.google.mlkit:genai-common:1.0.0-beta5")
+    // The speech recognition alternate: MediaPipe Tasks Audio runs the Parakeet `.litertlm` model.
+    // Its AAR declares minSdkVersion 24, so the app's compatibility floor stays unchanged.
+    implementation("com.google.mediapipe:tasks-audio:1.2.0")
     implementation("io.github.webrtc-sdk:android:150.7871.01")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.1")
+    testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
     androidTestImplementation(platform("androidx.compose:compose-bom:2025.04.01"))
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")

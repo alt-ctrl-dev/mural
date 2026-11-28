@@ -44,7 +44,7 @@ class CrossPlatformFixtureTest {
         val cases = Json.parseToJsonElement(File(dir, "redirect-cases.json").readText()).jsonObject.getValue("cases").jsonArray
         assertTrue(cases.isNotEmpty())
         for (item in cases.map { it.jsonObject }) {
-            val language = LanguageRegistry.get(item.getValue("language").jsonPrimitive.content)!!
+            val language = AndroidLanguages.get(item.getValue("language").jsonPrimitive.content)!!
             val detected = item.getValue("detected").jsonPrimitive.content
             val confidence = item.getValue("confidence").jsonPrimitive.double
             assertEquals("${language.id} / $detected / $confidence", item.getValue("redirect").jsonPrimitive.boolean,
@@ -57,6 +57,8 @@ class CrossPlatformFixtureTest {
         assertEquals(fieldPaths(Json.parseToJsonElement(source)), fieldPaths(Json.parseToJsonElement(reencoded)))
         assertEquals(content(Json.parseToJsonElement(source)), content(Json.parseToJsonElement(reencoded)))
         assertEquals(archive.sessions.map { it.passages }, ArchiveCodec.decode(reencoded).sessions.map { it.passages })
+        // An iPhone-shaped backup carries no report key: it decodes with none and re-encodes without one.
+        assertTrue(archive.reports.isEmpty())
     }
 
     @Test fun transcriptPassagesMatchTheSharedFixture() {
